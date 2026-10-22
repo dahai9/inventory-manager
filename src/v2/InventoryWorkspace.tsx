@@ -1451,6 +1451,10 @@ export default function InventoryWorkspace({
   const [outboundConfirmationCode, setOutboundConfirmationCode] = useState("");
   const [outboundNotice, setOutboundNotice] = useState<Notice | null>(null);
   const [outboundLoading, setOutboundLoading] = useState(false);
+  const outboundOperationRef = useRef(false);
+  const [outboundDraftLocked, setOutboundDraftLocked] = useState(false);
+  const outboundRequestsRef = useRef(new Map<string, { signature: string; input: object }>());
+  const outboundDocumentNumbersRef = useRef({ order: "", shipment: "" });
   const [outboundOrder, setOutboundOrder] = useState<CreateOutboundOrderResponse | null>(null);
   const [outboundAllocation, setOutboundAllocation] = useState<AllocateOutboundResponse | null>(null);
   const [outboundShipment, setOutboundShipment] = useState<ShipOutboundResponse | null>(null);
@@ -1499,6 +1503,7 @@ export default function InventoryWorkspace({
   const [returnReleaseReason, setReturnReleaseReason] = useState("");
   const [returnReleasePassword, setReturnReleasePassword] = useState("");
   const [returnLoading, setReturnLoading] = useState(false);
+  const returnOperationRef = useRef(false);
   const [returnNotice, setReturnNotice] = useState<Notice | null>(null);
   const returnScannerRef = useRef<HTMLInputElement>(null);
   const returnBarcodeCompositionRef = useRef(false);
@@ -2107,6 +2112,7 @@ export default function InventoryWorkspace({
       });
       const kind = voidDialog.kind;
       const documentId = voidDialog.documentId;
+      if (kind === "outbound" && outboundOrder?.order_id === documentId) resetOutboundWorkflow(false);
       setVoidDialog(null);
       setVoidReason("");
       setVoidPassword("");
@@ -2154,6 +2160,7 @@ export default function InventoryWorkspace({
 
   async function lookupReturnBarcode(event?: FormEvent<HTMLFormElement>, fromEnter = false) {
     event?.preventDefault();
+    if (returnOperationRef.current) return;
     if (returnBarcodeCompositionRef.current || returnBarcodeRejectedRef.current) {
       setReturnBarcode("");
       setReturnNotice({ type: "error", text: "本次 SN 已忽略，请切换英文后重新扫描。" });
@@ -2162,12 +2169,15 @@ export default function InventoryWorkspace({
     }
     const barcode = returnBarcode.trim().toUpperCase();
     if (!barcode) return;
+    returnOperationRef.current = true;
+    const context = workspaceContextRef.current;
     if (fromEnter && searchClearPreferences.inventory) setReturnBarcode("");
     setReturnLoading(true);
     setReturnNotice(null);
     try {
       const command = mode === "network" ? "v2_network_lookup_return_candidate" : "v2_lookup_return_candidate";
       const candidate = await invoke<ReturnCandidate>(command, { barcode });
+      if (context !== workspaceContextRef.current) return;
       const currentBatch = returnCandidates;
       if (currentBatch.some((item) => item.shipment_line_id === candidate.shipment_line_id)) {
         setReturnBarcode("");
@@ -2180,10 +2190,12 @@ export default function InventoryWorkspace({
         setReturnNotice({ type: "success", text: `已加入本批：${candidate.barcode} · ${candidate.order_no}` });
       }
     } catch (error) {
+      if (context !== workspaceContextRef.current) return;
       setReturnBarcode("");
       setReturnNotice({ type: "error", text: `退货扫码已拒绝：${displayError(error)}` });
       await playScannerAlert();
     } finally {
+      returnOperationRef.current = false;
       setReturnLoading(false);
       returnScannerRef.current?.focus();
     }
@@ -2191,7 +2203,8 @@ export default function InventoryWorkspace({
 
   async function importReturnBarcodes() {
     const candidates = parseBarcodeLines(returnBulkInput);
-    if (candidates.length === 0 || returnLoading) return;
+    if (candidates.length === 0 || returnOperationRef.current) return;
+    returnOperationRef.current = true;
     setReturnLoading(true);
     setReturnNotice(null);
     const accepted: ReturnCandidate[] = [];
@@ -2217,17 +2230,20 @@ export default function InventoryWorkspace({
       setReturnBulkInput("");
       setReturnNotice({ type: errors.length ? "warning" : "success", text: `已加入 ${accepted.length} 件退货 SN${errors.length ? `，${errors.length} 项被拒绝` : ""}。${errors.slice(0, 3).join("；")}` });
     } finally {
+      returnOperationRef.current = false;
       setReturnLoading(false);
       returnScannerRef.current?.focus();
     }
   }
 
   async function commitScannedReturn() {
+    if (returnOperationRef.current) return;
     const batch = returnCandidates;
     if (batch.length === 0 || !returnReason.trim()) {
       setReturnNotice({ type: "error", text: "请先扫描本批 SN 并填写统一退货原因" });
       return;
     }
+    returnOperationRef.current = true;
     setReturnLoading(true);
     try {
       const operationId = createId();
@@ -2256,6 +2272,7 @@ export default function InventoryWorkspace({
     } catch (error) {
       setReturnNotice({ type: "error", text: `登记退货失败：${displayError(error)}` });
     } finally {
+      returnOperationRef.current = false;
       setReturnLoading(false);
       if (returnStep === "scan") returnScannerRef.current?.focus();
     }
@@ -2374,16 +2391,24 @@ export default function InventoryWorkspace({
     returnBarcodeRejectedRef.current = false;
   }, [page, receiptStep, qualityStep, outboundStep, returnStep]);
 
+  // Focus the details form on entry, without interrupting edits when field
+  // validity or another workflow's loading state changes.
+  useEffect(() => {
+    if (page !== "receipt" || receiptStep !== 2 || catalogLoading || receiptLoading || scanChecking) return;
+    const focusFrame = window.requestAnimationFrame(() => {
+      const activeElement = document.activeElement;
+      if (activeElement instanceof HTMLInputElement
+        || activeElement instanceof HTMLTextAreaElement
+        || activeElement instanceof HTMLSelectElement) return;
+      receiptProductInputRef.current?.focus();
+    });
+    return () => window.cancelAnimationFrame(focusFrame);
+  }, [page, receiptStep, catalogLoading, receiptLoading, scanChecking]);
+
   useEffect(() => {
     let focusFrame: number | null = null;
     if (page === "receipt" && receiptStep === 1 && !catalogLoading && !receiptLoading && !scanChecking) {
       focusFrame = window.requestAnimationFrame(() => scannerInputRef.current?.focus());
-    } else if (page === "receipt" && receiptStep === 2 && !catalogLoading && !receiptLoading && !scanChecking) {
-      focusFrame = window.requestAnimationFrame(() => {
-        const input = receiptProductInputRef.current;
-        input?.focus();
-        if (input && selectedProduct && input.value.trim().toLocaleLowerCase() === selectedProduct.code.toLocaleLowerCase()) input.select();
-      });
     } else if (page === "quality" && qualityStep === 1 && !qualityLoading && !qualityScanChecking) {
       focusFrame = window.requestAnimationFrame(() => qualityScannerInputRef.current?.focus());
     } else if (page === "outbound" && outboundStep === 1 && !outboundLoading && !outboundScanChecking && !outboundShipment) {
@@ -2394,7 +2419,7 @@ export default function InventoryWorkspace({
     return () => {
       if (focusFrame !== null) window.cancelAnimationFrame(focusFrame);
     };
-  }, [catalogLoading, page, outboundLoading, outboundScanChecking, outboundShipment, outboundStep, qualityLoading, qualityScanChecking, qualityStep, receiptDetailsReady, receiptLoading, receiptStep, returnLoading, returnStep, scanChecking]);
+  }, [catalogLoading, page, outboundLoading, outboundScanChecking, outboundShipment, outboundStep, qualityLoading, qualityScanChecking, qualityStep, receiptLoading, receiptStep, returnLoading, returnStep, scanChecking]);
 
   function toggleNavGroup(groupId: NavigationGroupId) {
     setExpandedNavGroups((current) => {
@@ -2476,7 +2501,22 @@ export default function InventoryWorkspace({
     resetCatalogDraft();
   }
 
+  // Preserve the exact payload on retry: the server checks both the key and
+  // payload digest, including timestamps, when replaying a committed request.
+  function reuseOutboundRequest<T extends { request_id: string; idempotency_key: string }>(command: string, input: T): T {
+    const { request_id, idempotency_key, ...fields } = input;
+    const { shipped_at, confirmed_at, ...businessFields } = fields as typeof fields & { shipped_at?: string; confirmed_at?: string };
+    const signature = JSON.stringify(businessFields);
+    const cached = outboundRequestsRef.current.get(command);
+    if (cached?.signature === signature) return cached.input as T;
+    outboundRequestsRef.current.set(command, { signature, input });
+    return input;
+  }
+
   function resetOutboundWorkflow(preserveOrderDetails: boolean) {
+    outboundRequestsRef.current.clear();
+    outboundDocumentNumbersRef.current = { order: "", shipment: "" };
+    setOutboundDraftLocked(false);
     setOutboundOrder(null);
     setOutboundAllocation(null);
     setOutboundShipment(null);
@@ -2504,7 +2544,8 @@ export default function InventoryWorkspace({
   }
 
   function canOpenOutboundStep(step: OutboundStep): boolean {
-    if (step === 1) return true;
+    if (outboundShipment) return step === 3;
+    if (step === 1) return !outboundDraftLocked;
     if (step === 2) {
       return outboundScannedItems.length > 0;
     }
@@ -2740,6 +2781,13 @@ export default function InventoryWorkspace({
     setSourceReference("");
     setReceivedAt(getLocalDateTimeValue());
 
+    setReceiptWarrantyPreset("");
+    setReceiptWarrantyCustomDays("");
+    setReceiptWarrantyManualStart(false);
+    setReceiptWarrantyStartsAt(getLocalDateTimeValue());
+    setReceiptQualityPrechecked(false);
+    setReceiptQualityPrecheckNotes("");
+
     setQualityItems([]);
     setQualityLoading(false);
     setQualityStep(1);
@@ -2789,6 +2837,20 @@ export default function InventoryWorkspace({
     setVoidReason("");
     setVoidPassword("");
     setVoidLoading(false);
+    setSnCopyDialog(null);
+    setSnCopyPassword("");
+    setSnCopyLoading(false);
+
+    returnOperationRef.current = false;
+    setReturnBarcode("");
+    setReturnCandidates([]);
+    setReturnStep("scan");
+    setReturnReason("");
+    setReturnBulkInput("");
+    setReturnReleaseReason("");
+    setReturnReleasePassword("");
+    setReturnLoading(false);
+    setReturnNotice(null);
     setOperationCurrentPassword("");
     setOperationNewPassword("");
     setOperationConfirmPassword("");
@@ -2812,11 +2874,17 @@ export default function InventoryWorkspace({
     return scanCheckingRef.current
       || qualityScanCheckingRef.current
       || outboundScanCheckingRef.current
+      || returnOperationRef.current
+      || returnLoading
       || receiptLoading
       || qualityLoading
+      || qualityLabelsLoading
+      || outboundOperationRef.current
       || outboundLoading
+      || recentReceiptPickerLoading
       || catalogLoading
       || recordLoading
+      || recordExportLoading
       || renameOutboundLoading
       || voidLoading
       || snCopyLoading
@@ -2851,7 +2919,7 @@ export default function InventoryWorkspace({
   }, []);
 
   async function confirmWorkspaceReset(action: string, title: string): Promise<boolean> {
-    const activeScanCount = scannedBarcodes.length + selectedBarcodes.size + outboundScannedItems.length;
+    const activeScanCount = scannedBarcodes.length + selectedBarcodes.size + outboundScannedItems.length + returnCandidates.length;
     const hasOpenOutboundOrder = Boolean(outboundOrder && !outboundResolved);
     if (activeScanCount === 0 && !hasOpenOutboundOrder) return true;
     const details = [
@@ -3363,7 +3431,7 @@ export default function InventoryWorkspace({
   }
 
   function finishOutboundScan() {
-    if (outboundLoading || outboundScanChecking || outboundShipment) return;
+    if (outboundDraftLocked || outboundOperationRef.current || outboundLoading || outboundScanChecking || outboundShipment) return;
     if (outboundScannedItems.length === 0) {
       setOutboundScanNotice({ type: "error", text: "请至少扫描一个实际出货 SN，再进入下一步。" });
       return;
@@ -3373,7 +3441,7 @@ export default function InventoryWorkspace({
   }
 
   async function openRecentReceiptPicker() {
-    if (outboundLoading || outboundScanChecking || outboundShipment || recentReceiptPickerLoading) return;
+    if (outboundDraftLocked || outboundOperationRef.current || outboundLoading || outboundScanChecking || outboundShipment || recentReceiptPickerLoading) return;
     setRecentReceiptPickerOpen(true);
     setRecentReceiptPickerLoading(true);
     setRecentReceiptPickerNotice(null);
@@ -3410,12 +3478,13 @@ export default function InventoryWorkspace({
   }
 
   async function fillOutboundFromSelectedReceipts() {
-    if (outboundLoading || outboundScanChecking || outboundShipment || recentReceiptPickerLoading) return;
+    if (outboundDraftLocked || outboundOperationRef.current || outboundLoading || outboundScanChecking || outboundShipment || recentReceiptPickerLoading) return;
     const selectedRecords = recentReceiptRecords.filter((record) => selectedRecentReceiptIds.has(record.receipt_id));
     if (selectedRecords.length === 0) {
       setRecentReceiptPickerNotice({ type: "error", text: "请至少勾选一张入库单。" });
       return;
     }
+    outboundScanCheckingRef.current = true;
     setRecentReceiptPickerLoading(true);
     setRecentReceiptPickerNotice(null);
     setOutboundScanChecking(true);
@@ -3461,6 +3530,7 @@ export default function InventoryWorkspace({
       await playScannerAlert();
     } finally {
       setRecentReceiptPickerLoading(false);
+      outboundScanCheckingRef.current = false;
       setOutboundScanChecking(false);
       outboundScannerInputRef.current?.focus();
     }
@@ -3481,7 +3551,7 @@ export default function InventoryWorkspace({
   }
 
   async function completeOutboundScanAndShip(items: OutboundScannedItem[] = outboundScannedItems) {
-    if (outboundLoading || outboundShipment) return;
+    if (outboundOperationRef.current || outboundScanCheckingRef.current || outboundScanChecking || outboundLoading || outboundShipment) return;
     const quantity = items.length;
     if (quantity === 0) {
       setOutboundNotice({ type: "error", text: "请至少扫描一个实际出货 SN，再结束扫码。" });
@@ -3491,9 +3561,19 @@ export default function InventoryWorkspace({
       setOutboundNotice({ type: "error", text: "请先填写上游收货方。" });
       return;
     }
+    outboundOperationRef.current = true;
     setOutboundLoading(true);
     setOutboundNotice(null);
     try {
+      const warranty = makeWarrantyInput(
+        outboundWarrantyPreset,
+        outboundWarrantyCustomDays,
+        outboundWarrantyManualStart,
+        outboundWarrantyStartsAt,
+      );
+      setOutboundDraftLocked(true);
+      outboundDocumentNumbersRef.current.order ||= makeDocumentNumber("DD");
+      outboundDocumentNumbersRef.current.shipment ||= makeDocumentNumber("CK");
       let order = outboundOrder;
       if (!order) {
         const first = items[0];
@@ -3501,7 +3581,7 @@ export default function InventoryWorkspace({
         const common = {
           request_id: operationId,
           idempotency_key: `outbound-order:${operationId}`,
-          order_no: makeDocumentNumber("DD"),
+          order_no: outboundDocumentNumbersRef.current.order,
           upstream_receiver_name: outboundReceiver.trim(),
           sku_code: first.skuCode,
           sku_name: first.skuName,
@@ -3512,7 +3592,7 @@ export default function InventoryWorkspace({
         const input = mode === "network"
           ? (common satisfies NetworkCreateOutboundOrderRequest)
           : ({ ...common, actor_id: resolvedActorId } satisfies CreateOutboundOrderRequest);
-        order = await invoke<CreateOutboundOrderResponse>(command, { input });
+        order = await invoke<CreateOutboundOrderResponse>(command, { input: reuseOutboundRequest(command, input) });
         setOutboundOrder(order);
         void refreshCatalog();
       }
@@ -3532,22 +3612,16 @@ export default function InventoryWorkspace({
         const input = mode === "network"
           ? (common satisfies NetworkAllocateOutboundRequest)
           : ({ ...common, actor_id: resolvedActorId });
-        allocation = await invoke<AllocateOutboundResponse>(command, { input });
+        allocation = await invoke<AllocateOutboundResponse>(command, { input: reuseOutboundRequest(command, input) });
         setOutboundAllocation(allocation);
       }
 
       const operationId = createId();
-      const warranty = makeWarrantyInput(
-        outboundWarrantyPreset,
-        outboundWarrantyCustomDays,
-        outboundWarrantyManualStart,
-        outboundWarrantyStartsAt,
-      );
       const common = {
         request_id: operationId,
         idempotency_key: `outbound-shipment:${operationId}`,
         order_id: order.order_id,
-        shipment_no: outboundShipmentNo.trim() || makeDocumentNumber("CK"),
+        shipment_no: outboundShipmentNo.trim() || outboundDocumentNumbersRef.current.shipment,
         allocation_ids: [],
         barcodes: items.map((item) => item.barcode),
         shipped_at: new Date().toISOString(),
@@ -3557,7 +3631,7 @@ export default function InventoryWorkspace({
       const input = mode === "network"
         ? (common satisfies NetworkShipOutboundRequest)
         : ({ ...common, actor_id: resolvedActorId });
-      const shipment = await invoke<ShipOutboundResponse>(command, { input });
+      const shipment = await invoke<ShipOutboundResponse>(command, { input: reuseOutboundRequest(command, input) });
       setOutboundShipment(shipment);
       setOutboundStep(3);
       setOutboundShipmentNo(shipment.shipment_no);
@@ -3571,6 +3645,7 @@ export default function InventoryWorkspace({
       await playScannerAlert();
       outboundScannerInputRef.current?.focus();
     } finally {
+      outboundOperationRef.current = false;
       setOutboundLoading(false);
     }
   }
@@ -3584,7 +3659,7 @@ export default function InventoryWorkspace({
 
   async function addOutboundScannedBarcode() {
     const rawBarcode = outboundScannerInput;
-    if (!rawBarcode.trim() || outboundScanCheckingRef.current || outboundLoading || outboundShipment) return;
+    if (outboundDraftLocked || outboundOperationRef.current || !rawBarcode.trim() || outboundScanCheckingRef.current || outboundLoading || outboundShipment) return;
     outboundScanCheckingRef.current = true;
     setOutboundScanChecking(true);
     setOutboundScannerInput("");
@@ -3607,7 +3682,7 @@ export default function InventoryWorkspace({
 
   async function importOutboundBarcodes() {
     const candidates = parseBarcodeLines(outboundBulkInput);
-    if (candidates.length === 0 || outboundScanCheckingRef.current || outboundLoading || outboundShipment) return;
+    if (outboundDraftLocked || outboundOperationRef.current || candidates.length === 0 || outboundScanCheckingRef.current || outboundLoading || outboundShipment) return;
     outboundScanCheckingRef.current = true;
     setOutboundScanChecking(true);
     setOutboundBulkInput("");
@@ -3632,14 +3707,14 @@ export default function InventoryWorkspace({
   }
 
   function removeOutboundScannedBarcode(barcode: string) {
-    if (outboundScanCheckingRef.current || outboundLoading || outboundShipment) return;
+    if (outboundDraftLocked || outboundOperationRef.current || outboundScanCheckingRef.current || outboundLoading || outboundShipment) return;
     setOutboundScannedItems((current) => current.filter((item) => item.barcode !== barcode));
     setOutboundScanNotice({ type: "success", text: `已从出库扫码批次移除 SN ${barcode}。` });
     outboundScannerInputRef.current?.focus();
   }
 
   async function clearOutboundScanBatch() {
-    if (outboundScannedItems.length === 0 || outboundScanCheckingRef.current || outboundLoading || outboundShipment) return;
+    if (outboundDraftLocked || outboundOperationRef.current || outboundScannedItems.length === 0 || outboundScanCheckingRef.current || outboundLoading || outboundShipment) return;
     const approved = await confirm(
       `确定清空已核验的 ${outboundScannedItems.length} 个出库 SN 吗？`,
       { title: "清空出库扫码", kind: "warning" },
@@ -3651,11 +3726,12 @@ export default function InventoryWorkspace({
   }
 
   async function confirmOutboundDelivery() {
-    if (!outboundShipment) return;
+    if (!outboundShipment || outboundResolved || outboundOperationRef.current || outboundLoading) return;
     if (!outboundConfirmationCode.trim()) {
       setOutboundNotice({ type: "error", text: "请输入上游确认码。" });
       return;
     }
+    outboundOperationRef.current = true;
     setOutboundLoading(true);
     setOutboundNotice(null);
     try {
@@ -3673,36 +3749,22 @@ export default function InventoryWorkspace({
       const input = mode === "network"
         ? (common satisfies NetworkConfirmOutboundDeliveryRequest)
         : ({ ...common, confirmed_by: resolvedActorId });
-      const response = await invoke<ConfirmOutboundDeliveryResponse>(command, { input });
+      const response = await invoke<ConfirmOutboundDeliveryResponse>(command, { input: reuseOutboundRequest(command, input) });
       setOutboundNotice({ type: "success", text: `已确认交货 ${response.delivered_count} 件，批次状态：${response.shipment_status}。` });
       setOutboundResolved(true);
       void refreshDashboard();
     } catch (error) {
       setOutboundNotice({ type: "error", text: `交货确认失败：${displayError(error)}` });
     } finally {
+      outboundOperationRef.current = false;
       setOutboundLoading(false);
     }
   }
 
   function startNextOutboundOrder() {
-    setOutboundOrder(null);
-    setOutboundAllocation(null);
-    setOutboundShipment(null);
-    setOutboundResolved(false);
-    setOutboundReceiver("");
-    setOutboundReceiverSuggestionsOpen(false);
-    setOutboundScannerInput("");
-    setOutboundBulkInput("");
-    setOutboundScannedItems([]);
-    setOutboundShipmentNo("");
-    setOutboundConfirmationCode("");
-    setOutboundWarrantyPreset("");
-    setOutboundWarrantyCustomDays("");
-    setOutboundWarrantyManualStart(false);
+    if (outboundOperationRef.current || !outboundResolved) return;
+    resetOutboundWorkflow(false);
     setOutboundWarrantyStartsAt(getLocalDateTimeValue());
-    setOutboundScanNotice(null);
-    setOutboundNotice(null);
-    setOutboundStep(1);
     void refreshCatalog();
   }
 
@@ -4354,7 +4416,7 @@ export default function InventoryWorkspace({
               </div>
             </details>
             <div className="v2-workflow-actions">
-              <button className="v2-button primary" type="button" onClick={() => navigateReceiptStep(2)} disabled={!receiptReady || scanChecking || receiptLoading}>下一步：选择资料 <ArrowRight size={16} /></button>
+              <button className="v2-button primary" type="button" onClick={() => navigateReceiptStep(2)} disabled={barcodes.length === 0 || scanChecking || receiptLoading}>下一步：选择资料 <ArrowRight size={16} /></button>
             </div>
           </section>}
 
@@ -4779,12 +4841,13 @@ export default function InventoryWorkspace({
           </ol>
 
           {outboundStep === 2 && <form className="v2-outbound-step" onSubmit={(event) => { event.preventDefault(); void completeOutboundScanAndShip(); }}>
+            {outboundDraftLocked && <div className="v2-rule-hint"><ShieldAlert size={17} /><span>本单已提交，客户和 SN 已锁定。失败后请在本页重试，系统会继续处理同一订单；如需取消，请到单据记录中作废订单。</span></div>}
             <div className="v2-receipt-section-heading"><span>2</span><div><h3>选择上游客户并确认出库</h3><small>输入历史客户名称可直接选择，新客户会在确认出库时自动创建</small></div></div>
             <div>
               <div className="v2-form-grid">
                 <label className="v2-span-two v2-outbound-receiver-field"><span>上游收货方 *</span><div className="v2-outbound-receiver-input-wrap">
-                  <input value={outboundReceiver} onChange={(event) => { setOutboundReceiver(event.target.value); setOutboundReceiverSuggestionsOpen(true); }} onFocus={() => setOutboundReceiverSuggestionsOpen(true)} onBlur={() => window.setTimeout(() => setOutboundReceiverSuggestionsOpen(false), 120)} placeholder="例如：张三" autoComplete="off" role="combobox" aria-autocomplete="list" aria-expanded={outboundReceiverSuggestionsOpen} disabled={outboundLoading || mutationDisabled} />
-                  {outboundReceiverSuggestionsOpen && !mutationDisabled && <div className="v2-outbound-receiver-suggestions" role="listbox">
+                  <input value={outboundReceiver} onChange={(event) => { setOutboundReceiver(event.target.value); setOutboundReceiverSuggestionsOpen(true); }} onFocus={() => setOutboundReceiverSuggestionsOpen(true)} onBlur={() => window.setTimeout(() => setOutboundReceiverSuggestionsOpen(false), 120)} placeholder="例如：张三" autoComplete="off" role="combobox" aria-autocomplete="list" aria-expanded={outboundReceiverSuggestionsOpen} disabled={outboundDraftLocked || outboundLoading || mutationDisabled} />
+                  {outboundReceiverSuggestionsOpen && !outboundDraftLocked && !mutationDisabled && <div className="v2-outbound-receiver-suggestions" role="listbox">
                     {catalogLoading && <div className="v2-outbound-receiver-suggestion-empty">正在读取历史客户…</div>}
                     {!catalogLoading && outboundReceiverSuggestions.map((party) => <button key={party.party_id} type="button" role="option" onMouseDown={(event) => event.preventDefault()} onClick={() => { setOutboundReceiver(party.display_name); setOutboundReceiverSuggestionsOpen(false); }}>{party.display_name}<small>历史客户</small></button>)}
                     {!catalogLoading && outboundReceiverSuggestions.length === 0 && <div className="v2-outbound-receiver-suggestion-empty">暂无匹配客户；确认后会自动创建“{outboundReceiver.trim() || "新客户"}”</div>}
@@ -4796,19 +4859,19 @@ export default function InventoryWorkspace({
               <div className="v2-warranty-editor">
                 <div className="v2-warranty-heading"><span>客户质保（可选）</span><small>保存到本次出库的全部 SN</small></div>
                 <div className="v2-warranty-controls">
-                  <select value={outboundWarrantyPreset} onChange={(event) => setOutboundWarrantyPreset(event.target.value)} aria-label="客户质保期限">
+                  <select value={outboundWarrantyPreset} onChange={(event) => setOutboundWarrantyPreset(event.target.value)} aria-label="客户质保期限" disabled={outboundLoading || mutationDisabled}>
                     <option value="">无质保</option><option value="7">一个星期（7天）</option><option value="15">半个月（15天）</option><option value="30">一个月（30天）</option><option value="365">一年（365天）</option><option value="custom">自定义天数</option>
                   </select>
-                  {outboundWarrantyPreset === "custom" && <input type="number" min="1" max="36500" value={outboundWarrantyCustomDays} onChange={(event) => setOutboundWarrantyCustomDays(event.target.value)} placeholder="天数" aria-label="自定义客户质保天数" />}
-                  <label className="v2-inline-check"><input type="checkbox" checked={outboundWarrantyManualStart} onChange={(event) => setOutboundWarrantyManualStart(event.target.checked)} /><span>手动指定起算</span></label>
-                  {outboundWarrantyManualStart && <input type="datetime-local" step="1" value={outboundWarrantyStartsAt} onChange={(event) => setOutboundWarrantyStartsAt(event.target.value)} aria-label="客户质保起算时间" />}
+                  {outboundWarrantyPreset === "custom" && <input type="number" min="1" max="36500" value={outboundWarrantyCustomDays} onChange={(event) => setOutboundWarrantyCustomDays(event.target.value)} placeholder="天数" aria-label="自定义客户质保天数" disabled={outboundLoading || mutationDisabled} />}
+                  <label className="v2-inline-check"><input type="checkbox" disabled={outboundLoading || mutationDisabled} checked={outboundWarrantyManualStart} onChange={(event) => setOutboundWarrantyManualStart(event.target.checked)} /><span>手动指定起算</span></label>
+                  {outboundWarrantyManualStart && <input type="datetime-local" step="1" value={outboundWarrantyStartsAt} onChange={(event) => setOutboundWarrantyStartsAt(event.target.value)} aria-label="客户质保起算时间" disabled={outboundLoading || mutationDisabled} />}
                 </div>
               </div>
               <div className="v2-outbound-submit-row">
                 <label><span>出库批次号（可选）</span><input value={outboundShipmentNo} onChange={(event) => setOutboundShipmentNo(event.target.value)} placeholder="留空自动生成" disabled={outboundScanChecking || outboundLoading || mutationDisabled} /></label>
                 <button className="v2-button primary" type="submit" disabled={outboundLoading || outboundScanChecking || mutationDisabled}>{outboundLoading ? "正在归类并出库…" : finishOutboundLabel}</button>
               </div>
-              <div className="v2-workflow-actions"><button className="v2-button" type="button" onClick={() => navigateOutboundStep(1)} disabled={outboundLoading || outboundScanChecking}>上一步：修改扫码</button></div>
+              <div className="v2-workflow-actions"><button className="v2-button" type="button" onClick={() => navigateOutboundStep(1)} disabled={outboundDraftLocked || outboundLoading || outboundScanChecking}>上一步：修改扫码</button></div>
             </div>
           </form>}
 
@@ -4886,7 +4949,7 @@ export default function InventoryWorkspace({
               </div>}
               {outboundResolved && <div className="v2-inline-success"><CheckCircle2 size={18} /><span>本单已完成交货或退回处理，可以开始下一单。</span></div>}
               <div className="v2-workflow-actions">
-                <button className="v2-button" type="button" onClick={() => navigateOutboundStep(2)} disabled={outboundLoading}>上一步</button>
+
                 {outboundResolved && <button className="v2-button primary" type="button" onClick={startNextOutboundOrder}>开始下一单 <ArrowRight size={16} /></button>}
               </div>
             </>}

@@ -121,6 +121,7 @@ function App() {
   const [statementUnitPrice, setStatementUnitPrice] = useState("0");
   
   const [importPath, setImportPath] = useState<string | null>(null);
+  const [pendingImportPath, setPendingImportPath] = useState<string | null>(null);
   const [columns, setColumns] = useState<string[]>([]);
   const [shipCol, setShipCol] = useState("");
   const [shipTimeCol, setShipTimeCol] = useState("");
@@ -169,7 +170,7 @@ function App() {
   }
 
   useEffect(() => {
-    if (!activationStatus?.activated) return;
+    if (!activationStatus?.activated || useV2Workspace) return;
     
     const handleKeyDown = (e: KeyboardEvent) => {
       // 捕获 Ctrl+S 或 Cmd+S，不区分大小写
@@ -181,7 +182,7 @@ function App() {
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [importPath, activationStatus?.activated]); // Re-bind when importPath changes to ensure handleQuickSave uses the latest
+  }, [importPath, activationStatus?.activated, useV2Workspace]);
 
   async function handleQuickSave() {
     if (importPath) {
@@ -396,7 +397,7 @@ function App() {
       });
       if (selected && typeof selected === "string") {
         const cols = await invoke<string[]>("get_excel_columns", { path: selected });
-        setImportPath(selected);
+        setPendingImportPath(selected);
         setColumns(cols);
         
         // 自动识别列
@@ -451,16 +452,18 @@ function App() {
   }
 
   async function confirmImport() {
-    if (!importPath || !shipCol || !retCol || !custCol) return;
+    if (!pendingImportPath || !shipCol || !retCol || !custCol) return;
     try {
       await invoke("import_data", {
-        path: importPath,
+        path: pendingImportPath,
         shipCol,
         shipmentTimeCol: shipTimeCol || null,
         returnCol: retCol,
         returnTimeCol: retTimeCol || null,
         customerCol: custCol
       });
+      setImportPath(pendingImportPath);
+      setPendingImportPath(null);
       addLog("数据导入成功", "success");
       setShowImportDialog(false);
       updateSummary();

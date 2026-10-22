@@ -1292,7 +1292,27 @@ async fn load_shipment_lines(
     shipment_id: &str,
     selected: &[String],
 ) -> OutboundResult<Vec<sqlx::sqlite::SqliteRow>> {
-    let query = "SELECT osl.id AS shipment_line_id, osl.inventory_unit_id AS unit_id, osl.outbound_allocation_id AS allocation_id, oa.outbound_order_line_id AS order_line_id, iu.inventory_status, iu.quality_status, iu.version FROM outbound_shipment_lines osl JOIN outbound_allocations oa ON oa.id = osl.outbound_allocation_id AND oa.workspace_id = osl.workspace_id JOIN inventory_units iu ON iu.id = osl.inventory_unit_id AND iu.workspace_id = osl.workspace_id WHERE osl.workspace_id = ?1 AND osl.outbound_shipment_id = ?2 AND iu.inventory_status = 'shipped' AND NOT EXISTS (SELECT 1 FROM delivery_confirmation_lines dcl WHERE dcl.outbound_shipment_line_id = osl.id AND dcl.workspace_id = osl.workspace_id)";
+    let query = r#"
+        SELECT osl.id AS shipment_line_id, osl.inventory_unit_id AS unit_id,
+               osl.outbound_allocation_id AS allocation_id,
+               oa.outbound_order_line_id AS order_line_id,
+               iu.inventory_status, iu.quality_status, iu.version
+          FROM outbound_shipment_lines osl
+          JOIN outbound_allocations oa
+            ON oa.id = osl.outbound_allocation_id AND oa.workspace_id = osl.workspace_id
+          JOIN inventory_units iu
+            ON iu.id = osl.inventory_unit_id AND iu.workspace_id = osl.workspace_id
+         WHERE osl.workspace_id = ?1 AND osl.outbound_shipment_id = ?2
+           AND oa.status = 'shipped' AND iu.inventory_status = 'shipped'
+           AND NOT EXISTS (
+               SELECT 1 FROM outbound_return_lines rl
+                WHERE rl.outbound_shipment_line_id = osl.id AND rl.workspace_id = osl.workspace_id
+           )
+           AND NOT EXISTS (
+               SELECT 1 FROM delivery_confirmation_lines dcl
+                WHERE dcl.outbound_shipment_line_id = osl.id AND dcl.workspace_id = osl.workspace_id
+           )
+    "#;
     let rows = sqlx::query(query)
         .bind(workspace_id)
         .bind(shipment_id)
@@ -1742,6 +1762,167 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn returned_shipment_cannot_confirm_delivery_of_reshipped_inventory() {
+        let path = std::env::temp_dir().join(format!(
+            "inventory-returned-delivery-test-{}.sqlite",
+            Uuid::now_v7()
+        ));
+        let database = OfflineDatabase::open(&path).await.expect("open database");
+        database
+            .create_catalog_product(CreateCatalogProductRequest {
+                code: "SKU-X".to_owned(),
+                name: "Model X".to_owned(),
+                serial_prefix: None,
+                serial_forbidden_chars: String::new(),
+            })
+            .await
+            .expect("create product");
+        for (name, role) in [
+            ("Owner", CatalogPartyRole::GoodsOwner),
+            ("Supplier X", CatalogPartyRole::Supplier),
+        ] {
+            database
+                .create_catalog_party(CreateCatalogPartyRequest {
+                    display_name: name.to_owned(),
+                    role,
+                })
+                .await
+                .expect("create party");
+        }
+        let mut request = receipt("receipt", "receipt-key", "Owner", "SN-1");
+        request.quality_prechecked = true;
+        database
+            .post_receipt(request)
+            .await
+            .expect("receive inventory");
+
+        async fn ship(database: &OfflineDatabase, suffix: &str) -> ShipOutboundResponse {
+            let order = database
+                .create_outbound_order(CreateOutboundOrderRequest {
+                    request_id: format!("order-{suffix}"),
+                    idempotency_key: format!("order-key-{suffix}"),
+                    order_no: format!("O-{suffix}"),
+                    upstream_receiver_name: format!("Receiver {suffix}"),
+                    sku_code: "SKU-X".to_owned(),
+                    sku_name: "Model X".to_owned(),
+                    required_quantity: 1,
+                    required_at: None,
+                    actor_id: "operator".to_owned(),
+                })
+                .await
+                .expect("create order");
+            database
+                .allocate_outbound_order(AllocateOutboundRequest {
+                    request_id: format!("allocate-{suffix}"),
+                    idempotency_key: format!("allocate-key-{suffix}"),
+                    order_id: order.order_id.clone(),
+                    order_line_id: order.order_line_id,
+                    barcodes: vec!["SN-1".to_owned()],
+                    allow_mixed_skus: false,
+                    actor_id: "operator".to_owned(),
+                })
+                .await
+                .expect("allocate inventory");
+            database
+                .ship_outbound_order(ShipOutboundRequest {
+                    request_id: format!("ship-{suffix}"),
+                    idempotency_key: format!("ship-key-{suffix}"),
+                    order_id: order.order_id,
+                    shipment_no: format!("S-{suffix}"),
+                    allocation_ids: Vec::new(),
+                    barcodes: vec!["SN-1".to_owned()],
+                    shipped_at: "2026-08-01T02:00:00Z".to_owned(),
+                    actor_id: "operator".to_owned(),
+                    warranty: None,
+                })
+                .await
+                .expect("ship inventory")
+        }
+
+        let first = ship(&database, "1").await;
+        database
+            .return_outbound_shipment(ReturnOutboundShipmentRequest {
+                request_id: "return".to_owned(),
+                idempotency_key: "return-key".to_owned(),
+                shipment_id: first.shipment_id.clone(),
+                shipment_line_ids: Vec::new(),
+                return_no: "RT-1".to_owned(),
+                returned_at: "2026-08-01T03:00:00Z".to_owned(),
+                reason: "Return before delivery".to_owned(),
+                operation_password: None,
+                release_reason: None,
+                actor_id: "operator".to_owned(),
+            })
+            .await
+            .expect("return shipment");
+        database
+            .complete_inspection(CompleteInspectionRequest {
+                request_id: "retest".to_owned(),
+                idempotency_key: "retest-key".to_owned(),
+                inspection_no: "Q-RETEST".to_owned(),
+                inspection_kind: InspectionKind::Retest,
+                inspector_id: "qc".to_owned(),
+                inspected_at: "2026-08-01T04:00:00Z".to_owned(),
+                results: vec![InspectionResultInput {
+                    barcode: "SN-1".to_owned(),
+                    outcome: QualityOutcome::Passed,
+                    quality_label_id: None,
+                    defect_code: None,
+                    measurements: json!({}),
+                    notes: None,
+                }],
+            })
+            .await
+            .expect("retest inventory");
+        let second = ship(&database, "2").await;
+        for (index, selected) in [vec![first.items[0].shipment_line_id.clone()], Vec::new()]
+            .into_iter()
+            .enumerate()
+        {
+            let result = database
+                .confirm_outbound_delivery(ConfirmOutboundDeliveryRequest {
+                    request_id: format!("stale-delivery-{index}"),
+                    idempotency_key: format!("stale-delivery-key-{index}"),
+                    shipment_id: first.shipment_id.clone(),
+                    confirmation_code: format!("STALE-{index}"),
+                    shipment_line_ids: selected,
+                    confirmed_at: "2026-08-01T05:00:00Z".to_owned(),
+                    confirmed_by: "receiver".to_owned(),
+                    notes: None,
+                })
+                .await;
+            assert!(result.is_err(), "returned shipment must reject delivery");
+        }
+        let trace = database
+            .inventory_trace("SN-1")
+            .await
+            .expect("trace inventory");
+        assert_eq!(trace.inventory_status, "shipped");
+        let confirmation_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM delivery_confirmations")
+                .fetch_one(database.pool())
+                .await
+                .expect("count confirmations");
+        assert_eq!(confirmation_count, 0, "rejected requests must be atomic");
+        let delivery = database
+            .confirm_outbound_delivery(ConfirmOutboundDeliveryRequest {
+                request_id: "current-delivery".to_owned(),
+                idempotency_key: "current-delivery-key".to_owned(),
+                shipment_id: second.shipment_id,
+                confirmation_code: "CURRENT".to_owned(),
+                shipment_line_ids: Vec::new(),
+                confirmed_at: "2026-08-01T06:00:00Z".to_owned(),
+                confirmed_by: "receiver".to_owned(),
+                notes: None,
+            })
+            .await
+            .expect("confirm current shipment");
+        assert_eq!(delivery.delivered_count, 1);
+        database.pool().close().await;
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
     async fn scan_first_allocation_groups_mixed_skus_into_one_order() {
         let path = std::env::temp_dir().join(format!(
             "inventory-mixed-outbound-test-{}.sqlite",
@@ -1803,20 +1984,29 @@ mod tests {
                 .await
                 .expect("mixed outbound inspection");
         }
+        let order_request = CreateOutboundOrderRequest {
+            request_id: "mixed-order".to_owned(),
+            idempotency_key: "mixed-order-key".to_owned(),
+            order_no: "MIXED-1".to_owned(),
+            upstream_receiver_name: "Upstream Mixed".to_owned(),
+            sku_code: "SKU-X".to_owned(),
+            sku_name: "Model X".to_owned(),
+            required_quantity: 2,
+            required_at: None,
+            actor_id: "operator".to_owned(),
+        };
         let order = database
-            .create_outbound_order(CreateOutboundOrderRequest {
-                request_id: "mixed-order".to_owned(),
-                idempotency_key: "mixed-order-key".to_owned(),
-                order_no: "MIXED-1".to_owned(),
-                upstream_receiver_name: "Upstream Mixed".to_owned(),
-                sku_code: "SKU-X".to_owned(),
-                sku_name: "Model X".to_owned(),
-                required_quantity: 2,
-                required_at: None,
-                actor_id: "operator".to_owned(),
-            })
+            .create_outbound_order(order_request.clone())
             .await
             .expect("create mixed order");
+        let order_replay = database
+            .create_outbound_order(order_request)
+            .await
+            .expect("replay committed order after losing its response");
+        assert!(order_replay.idempotent_replay);
+        let mut expected = serde_json::to_value(&order).expect("serialize first response");
+        expected["idempotent_replay"] = json!(true);
+        assert_eq!(serde_json::to_value(&order_replay).unwrap(), expected);
         let catalog = database
             .list_reference_catalog()
             .await
@@ -1825,18 +2015,27 @@ mod tests {
             party.display_name == "Upstream Mixed"
                 && party.roles.contains(&CatalogPartyRole::UpstreamReceiver)
         }));
+        let allocation_request = AllocateOutboundRequest {
+            request_id: "mixed-allocation".to_owned(),
+            idempotency_key: "mixed-allocation-key".to_owned(),
+            order_id: order.order_id.clone(),
+            order_line_id: order.order_line_id.clone(),
+            barcodes: vec!["X-1".to_owned(), "Y-1".to_owned()],
+            allow_mixed_skus: true,
+            actor_id: "operator".to_owned(),
+        };
         let allocation = database
-            .allocate_outbound_order(AllocateOutboundRequest {
-                request_id: "mixed-allocation".to_owned(),
-                idempotency_key: "mixed-allocation-key".to_owned(),
-                order_id: order.order_id.clone(),
-                order_line_id: order.order_line_id.clone(),
-                barcodes: vec!["X-1".to_owned(), "Y-1".to_owned()],
-                allow_mixed_skus: true,
-                actor_id: "operator".to_owned(),
-            })
+            .allocate_outbound_order(allocation_request.clone())
             .await
             .expect("allocate mixed order");
+        let allocation_replay = database
+            .allocate_outbound_order(allocation_request)
+            .await
+            .expect("replay committed allocation after losing its response");
+        assert!(allocation_replay.idempotent_replay);
+        let mut expected = serde_json::to_value(&allocation).expect("serialize first response");
+        expected["idempotent_replay"] = json!(true);
+        assert_eq!(serde_json::to_value(&allocation_replay).unwrap(), expected);
         assert_eq!(allocation.allocated_count, 2);
         let details = database
             .outbound_order_details(&order.order_id)
@@ -1850,21 +2049,77 @@ mod tests {
         assert!(details.lines.iter().any(|line| line.sku_code == "SKU-X"));
         assert!(details.lines.iter().any(|line| line.sku_code == "SKU-Y"));
 
+        let shipment_request = ShipOutboundRequest {
+            request_id: "mixed-shipment".to_owned(),
+            idempotency_key: "mixed-shipment-key".to_owned(),
+            order_id: order.order_id,
+            shipment_no: "MIXED-S-1".to_owned(),
+            allocation_ids: Vec::new(),
+            barcodes: vec!["X-1".to_owned(), "Y-1".to_owned()],
+            shipped_at: "2026-08-01T01:02:00Z".to_owned(),
+            actor_id: "operator".to_owned(),
+            warranty: None,
+        };
         let shipment = database
-            .ship_outbound_order(ShipOutboundRequest {
-                request_id: "mixed-shipment".to_owned(),
-                idempotency_key: "mixed-shipment-key".to_owned(),
-                order_id: order.order_id,
-                shipment_no: "MIXED-S-1".to_owned(),
-                allocation_ids: Vec::new(),
-                barcodes: vec!["X-1".to_owned(), "Y-1".to_owned()],
-                shipped_at: "2026-08-01T01:02:00Z".to_owned(),
-                actor_id: "operator".to_owned(),
-                warranty: None,
-            })
+            .ship_outbound_order(shipment_request.clone())
             .await
             .expect("ship mixed order");
+        let shipment_replay = database
+            .ship_outbound_order(shipment_request)
+            .await
+            .expect("replay committed shipment after losing its response");
+        assert!(shipment_replay.idempotent_replay);
+        let mut expected = serde_json::to_value(&shipment).expect("serialize first response");
+        expected["idempotent_replay"] = json!(true);
+        assert_eq!(serde_json::to_value(&shipment_replay).unwrap(), expected);
         assert_eq!(shipment.shipped_count, 2);
+        let delivery_request = ConfirmOutboundDeliveryRequest {
+            request_id: "mixed-delivery".to_owned(),
+            idempotency_key: "mixed-delivery-key".to_owned(),
+            shipment_id: shipment.shipment_id.clone(),
+            confirmation_code: "MIXED-CONFIRM-1".to_owned(),
+            shipment_line_ids: Vec::new(),
+            confirmed_at: "2026-08-01T01:03:00Z".to_owned(),
+            confirmed_by: "operator".to_owned(),
+            notes: None,
+        };
+        let delivery = database
+            .confirm_outbound_delivery(delivery_request.clone())
+            .await
+            .expect("confirm mixed delivery");
+        let replay = database
+            .confirm_outbound_delivery(delivery_request)
+            .await
+            .expect("replay committed delivery after losing its response");
+        assert!(replay.idempotent_replay);
+        assert_eq!(replay.confirmation_id, delivery.confirmation_id);
+        assert_eq!(replay.delivered_count, 2);
+        for (table, expected) in [
+            ("outbound_orders", 1_i64),
+            ("outbound_order_lines", 2),
+            ("outbound_allocations", 2),
+            ("outbound_shipments", 1),
+            ("outbound_shipment_lines", 2),
+            ("delivery_confirmations", 1),
+            ("delivery_confirmation_lines", 2),
+        ] {
+            let count: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {table}"))
+                .fetch_one(database.pool())
+                .await
+                .expect("count persisted workflow facts");
+            assert_eq!(count, expected, "replay must not duplicate {table}");
+        }
+        for barcode in ["X-1", "Y-1"] {
+            assert_eq!(
+                database
+                    .inventory_trace(barcode)
+                    .await
+                    .unwrap()
+                    .inventory_status,
+                "delivered"
+            );
+        }
+        database.pool().close().await;
         let _ = std::fs::remove_file(path);
     }
 
