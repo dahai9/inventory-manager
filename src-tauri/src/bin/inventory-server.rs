@@ -62,6 +62,11 @@ impl From<NetworkServiceError> for ApiError {
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let (status, code, message) = match &self.0 {
+            NetworkServiceError::PasswordConfirmationFailed => (
+                StatusCode::FORBIDDEN,
+                "password_confirmation_failed",
+                "账号密码错误或已锁定",
+            ),
             NetworkServiceError::Invalid(_) => {
                 (StatusCode::BAD_REQUEST, "invalid_request", "请求数据无效")
             }
@@ -158,6 +163,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             post(list_outbound_order_records),
         )
         .route("/v1/records/outbound/detail", post(outbound_order_document))
+        .route(
+            "/v1/records/outbound/export-with-suppliers",
+            post(outbound_document_with_suppliers),
+        )
         .route(
             "/v1/records/outbound/void",
             post(void_outbound_order_document),
@@ -521,6 +530,32 @@ async fn outbound_order_document(
     state
         .service
         .outbound_order_document_network(tenant_id, bearer, request.id)
+        .await
+        .map(Json)
+        .map_err(Into::into)
+}
+
+#[derive(Deserialize)]
+struct SupplierExportRequest {
+    order_id: Uuid,
+    password: String,
+}
+
+async fn outbound_document_with_suppliers(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(request): Json<SupplierExportRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let tenant_id = tenant_id(&headers)?;
+    let bearer = bearer_token(&headers)?;
+    state
+        .service
+        .outbound_document_with_suppliers_network(
+            tenant_id,
+            bearer,
+            request.order_id,
+            &request.password,
+        )
         .await
         .map(Json)
         .map_err(Into::into)

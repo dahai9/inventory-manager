@@ -1298,6 +1298,39 @@ function isInspectionEligible(
     && (item.quality_status === "failed" || item.quality_status === "passed" || item.quality_status === "waived");
 }
 
+function OutboundExportControls({ mode, batch = false, disabled, loading, onExport }: {
+  mode: WorkspaceMode;
+  batch?: boolean;
+  disabled: boolean;
+  loading: boolean;
+  onExport: (supplierPassword?: string) => Promise<void>;
+}) {
+  const [supplierPassword, setSupplierPassword] = useState<string | null>(null);
+  const passwordLabel = mode === "network" ? "当前账号密码" : "危险操作密码";
+
+  function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (disabled || supplierPassword === "") return;
+    void onExport(supplierPassword ?? undefined);
+    setSupplierPassword(null);
+  }
+
+  return (
+    <form className="v2-outbound-export-controls" onSubmit={submit}>
+      <label className="v2-record-export-option" title="勾选后，第二张工作表将按供应商和商品统计出库数、已退货数和净出货数。">
+        <input type="checkbox" checked={supplierPassword !== null} onChange={(event) => setSupplierPassword(event.target.checked ? "" : null)} disabled={disabled} />
+        包含供应商
+      </label>
+      {supplierPassword !== null && <input className="v2-export-password" type="password" value={supplierPassword}
+        onChange={(event) => setSupplierPassword(event.target.value)} placeholder={passwordLabel} aria-label={passwordLabel}
+        autoComplete="off" autoFocus required disabled={disabled} />}
+      <button className={batch ? "v2-button primary" : "v2-button"} type="submit" disabled={disabled || supplierPassword === ""}>
+        <Download size={16} /> {loading ? "正在导出…" : batch ? "批量导出" : "导出出库单"}
+      </button>
+    </form>
+  );
+}
+
 export default function InventoryWorkspace({
   onBackToLegacy,
   onRequestActivation,
@@ -1959,7 +1992,7 @@ export default function InventoryWorkspace({
       : new Set());
   }
 
-  async function exportSelectedBusinessDocuments() {
+  async function exportSelectedBusinessDocuments(supplierPassword?: string) {
     const records = recordTab === "receipt"
       ? receiptRecords
         .filter((record) => selectedReceiptRecordIds.has(record.receipt_id))
@@ -1972,20 +2005,19 @@ export default function InventoryWorkspace({
       return;
     }
     const timestamp = getLocalDateTimeValue().replace(/[-:T]/g, "").slice(0, 12);
-    const path = await save({
-      filters: [{ name: "Excel", extensions: ["xlsx"] }],
-      defaultPath: `批量${recordTab === "receipt" ? "收货单" : "出库单"}_${timestamp}.xlsx`,
-    });
-    if (!path) return;
-
     setRecordExportLoading(true);
     setRecordNotice(null);
     try {
+      const path = await save({
+        filters: [{ name: "Excel", extensions: ["xlsx"] }],
+        defaultPath: `批量${recordTab === "receipt" ? "收货单" : "出库单"}_${timestamp}.xlsx`,
+      });
+      if (!path) return;
       const prefix = mode === "network" ? "v2_network" : "v2";
       const command = `${prefix}_export_${recordTab === "receipt" ? "receipt_documents" : "outbound_order_documents"}`;
       const response = await invoke<BatchDocumentExportResult>(command, recordTab === "receipt"
         ? { documents: records, path }
-        : { documents: records, path, includeAfterSales: includeBatchAfterSales });
+        : { documents: records, path, includeAfterSales: includeBatchAfterSales, ...(supplierPassword && { supplierPassword }) });
       const afterSalesText = recordTab === "outbound" && includeBatchAfterSales
         ? `，包含 ${response.after_sales_count} 条售后记录`
         : "";
@@ -2000,22 +2032,23 @@ export default function InventoryWorkspace({
     }
   }
 
-  async function exportBusinessDocument(kind: "receipt" | "outbound", id: string, documentNo: string) {
-    const path = await save({
-      filters: [{ name: "Excel", extensions: ["xlsx"] }],
-      defaultPath: `${documentNo}_${kind === "receipt" ? "收货单" : "出库单"}.xlsx`,
-    });
-    if (!path) return;
-    setRecordLoading(true);
+  async function exportBusinessDocument(kind: "receipt" | "outbound", id: string, documentNo: string, supplierPassword?: string) {
+    setRecordExportLoading(true);
+    setRecordNotice(null);
     try {
+      const path = await save({
+        filters: [{ name: "Excel", extensions: ["xlsx"] }],
+        defaultPath: `${documentNo}_${kind === "receipt" ? "收货单" : "出库单"}.xlsx`,
+      });
+      if (!path) return;
       const prefix = mode === "network" ? "v2_network" : "v2";
       const command = `${prefix}_export_${kind === "receipt" ? "receipt_document" : "outbound_order_document"}`;
-      await invoke(command, kind === "receipt" ? { receiptId: id, path } : { orderId: id, path });
+      await invoke(command, kind === "receipt" ? { receiptId: id, path } : { orderId: id, path, ...(supplierPassword && { supplierPassword }) });
       setRecordNotice({ type: "success", text: `Excel 单据已导出：${path}` });
     } catch (error) {
       setRecordNotice({ type: "error", text: `导出失败：${displayError(error)}` });
     } finally {
-      setRecordLoading(false);
+      setRecordExportLoading(false);
     }
   }
 
@@ -4711,9 +4744,12 @@ export default function InventoryWorkspace({
             <small>仅导出当前查询已加载的记录，最多 200 张。{recordTab === "outbound" ? "未出库且未作废的订单需完成出库后才能勾选。" : ""}</small>
           </div>
           <div className="v2-record-batch-actions">
-            {recordTab === "outbound" && <label className="v2-record-after-sales-option"><input type="checkbox" checked={includeBatchAfterSales} onChange={(event) => setIncludeBatchAfterSales(event.target.checked)} disabled={recordBusy} /><span>包含售后记录</span></label>}
+            {recordTab === "outbound" && <label className="v2-record-export-option"><input type="checkbox" checked={includeBatchAfterSales} onChange={(event) => setIncludeBatchAfterSales(event.target.checked)} disabled={recordBusy} /><span>包含售后记录</span></label>}
             <button className="v2-button" type="button" onClick={() => toggleAllVisibleRecords(false)} disabled={recordBusy || selectedRecordCount === 0}>清除选择</button>
-            <button className="v2-button primary" type="button" onClick={() => void exportSelectedBusinessDocuments()} disabled={recordBusy || selectedRecordCount === 0}><Download size={16} /> {recordExportLoading ? "正在导出…" : "批量导出"}</button>
+            {recordTab === "outbound"
+              ? <OutboundExportControls key={`${workspaceContextRef.current}:${[...selectedRecordIds].join(",")}`} mode={mode} batch
+                  disabled={recordBusy || selectedRecordCount === 0} loading={recordExportLoading} onExport={exportSelectedBusinessDocuments} />
+              : <button className="v2-button primary" type="button" onClick={() => void exportSelectedBusinessDocuments()} disabled={recordBusy || selectedRecordCount === 0}><Download size={16} /> {recordExportLoading ? "正在导出…" : "批量导出"}</button>}
           </div>
         </div>
         {recordTab === "outbound" ? (
@@ -4735,29 +4771,66 @@ export default function InventoryWorkspace({
             })}
           </tbody></table></div></div>
         )}
-        {selectedOutboundDocument && <div className="v2-catalog-modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setSelectedOutboundDocument(null); }} onKeyDown={(event) => { if (event.key === "Escape") setSelectedOutboundDocument(null); }}>
-          <section className="v2-catalog-modal v2-record-detail-modal" role="dialog" aria-modal="true" aria-labelledby="v2-outbound-document-title" tabIndex={-1}>
-          <header><div><span className="v2-eyebrow">出库订单详情</span><h3 id="v2-outbound-document-title">{selectedOutboundDocument.order_no} · {selectedOutboundDocument.receiver_name}</h3></div><div className="v2-detail-actions">
-            {selectedOutboundDocument.status !== "voided" && <button className="v2-button" type="button" onClick={() => openRenameOutboundDialog(selectedOutboundDocument)} disabled={recordLoading || mutationDisabled}><Pencil size={16} /> 修改客户名称</button>}
-            <button className="v2-button danger" type="button" disabled={!selectedOutboundDocument.void_eligibility.can_void || recordLoading} title={selectedOutboundDocument.void_eligibility.blockers.join("；") || "作废出库订单"} onClick={() => openVoidDialog("outbound", selectedOutboundDocument.order_id, selectedOutboundDocument.order_no, selectedOutboundDocument.items.length, selectedOutboundDocument.void_eligibility)}><Ban size={16} /> 作废单据</button>
-            <button className="v2-button" type="button" onClick={() => openSnCopyDialog("outbound", selectedOutboundDocument.order_id, selectedOutboundDocument.order_no, selectedOutboundDocument.items.length)} disabled={recordLoading}><Copy size={16} /> 复制整单 SN</button>
-            <button className="v2-button" type="button" onClick={() => void exportBusinessDocument("outbound", selectedOutboundDocument.order_id, selectedOutboundDocument.order_no)}><Download size={16} /> 导出出库单</button>
-            <button className="v2-icon-button" type="button" onClick={() => setSelectedOutboundDocument(null)} aria-label="关闭详情" title="关闭"><X size={18} /></button>
-          </div></header>
-          <div className="v2-record-detail-body">
-          <div className="v2-record-detail-meta"><span>订单状态 <strong>{documentStatusLabel(selectedOutboundDocument.status)}</strong></span><span>最近出库 <strong>{selectedOutboundDocument.latest_shipment_no ?? "未出库"}</strong></span><span>客户质保 <strong>{selectedOutboundDocument.items.find((item) => item.warranty)?.warranty?.label_snapshot ?? "无质保"}</strong></span></div>
-          {selectedOutboundDocument.void_info && <div className="v2-void-fact"><Ban size={18} /><div><strong>该出库订单已作废</strong><span>{formatDateTime(selectedOutboundDocument.void_info.voided_at)} · {selectedOutboundDocument.void_info.actor_id}</span><p>{selectedOutboundDocument.void_info.reason}</p></div></div>}
-          {!selectedOutboundDocument.void_eligibility.can_void && !selectedOutboundDocument.void_info && <div className="v2-void-blockers"><ShieldAlert size={18} /><div><strong>当前不能作废</strong>{selectedOutboundDocument.void_eligibility.blockers.map((blocker) => <span key={blocker}>{blocker}</span>)}</div></div>}
-          <div className="v2-table-wrap"><table><thead><tr><th>SKU</th><th>商品名称</th><th>SN</th><th>库存状态</th><th>出库单</th><th>质保</th><th>售后</th></tr></thead><tbody>{selectedOutboundDocument.items.map((item) => <tr key={`${item.barcode}-${item.shipment_line_id ?? "allocation"}`}><td>{item.sku_code}</td><td>{item.sku_name}</td><td className="v2-mono">{item.barcode}</td><td><span className={`v2-badge inventory-${item.inventory_status}`}>{inventoryStatusLabels[item.inventory_status]}</span></td><td>{item.shipment_no ?? "未出库"}</td><td>{item.warranty ? item.warranty.label_snapshot : "无质保"}</td><td>{item.return_no ? `${item.return_no} · ${formatDateTime(item.returned_at ?? "")}` : "—"}</td></tr>)}</tbody></table></div>
-          </div>
+        {selectedOutboundDocument && <div className="v2-catalog-modal-backdrop v2-outbound-detail-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setSelectedOutboundDocument(null); }} onKeyDown={(event) => { if (event.key === "Escape") setSelectedOutboundDocument(null); }}>
+          <section className="v2-catalog-modal v2-record-detail-modal v2-outbound-detail" role="dialog" aria-modal="true" aria-labelledby="v2-outbound-document-title" tabIndex={-1}>
+            <header>
+              <div>
+                <span className="v2-eyebrow">出库订单详情</span>
+                <h3 id="v2-outbound-document-title">{selectedOutboundDocument.order_no}</h3>
+              </div>
+              <button className="v2-icon-button" type="button" onClick={() => setSelectedOutboundDocument(null)} aria-label="关闭详情" title="关闭"><X size={18} /></button>
+            </header>
+            <div className="v2-record-detail-body">
+              {recordNotice && <div role="status" className={`v2-notice ${recordNotice.type}`}>{recordNotice.text}</div>}
+              <dl className="v2-outbound-detail-summary">
+                <div><dt>客户</dt><dd>{selectedOutboundDocument.receiver_name}</dd></div>
+                <div><dt>订单状态</dt><dd>{documentStatusLabel(selectedOutboundDocument.status)}</dd></div>
+                <div><dt>最近出库</dt><dd>{selectedOutboundDocument.latest_shipment_no ?? "未出库"}</dd></div>
+                <div><dt>客户质保</dt><dd>{selectedOutboundDocument.items.find((item) => item.warranty)?.warranty?.label_snapshot ?? "无质保"}</dd></div>
+              </dl>
+              <div className="v2-outbound-detail-actions">
+                <div className="v2-document-tools">
+                  {selectedOutboundDocument.status !== "voided" && <button className="v2-button" type="button" onClick={() => openRenameOutboundDialog(selectedOutboundDocument)} disabled={recordBusy || mutationDisabled}><Pencil size={16} /> 修改客户名称</button>}
+                  <button className="v2-button danger" type="button" disabled={!selectedOutboundDocument.void_eligibility.can_void || recordBusy} title={selectedOutboundDocument.void_eligibility.blockers.join("；") || "作废出库订单"} onClick={() => openVoidDialog("outbound", selectedOutboundDocument.order_id, selectedOutboundDocument.order_no, selectedOutboundDocument.items.length, selectedOutboundDocument.void_eligibility)}><Ban size={16} /> 作废单据</button>
+                  <button className="v2-button" type="button" onClick={() => openSnCopyDialog("outbound", selectedOutboundDocument.order_id, selectedOutboundDocument.order_no, selectedOutboundDocument.items.length)} disabled={recordBusy}><Copy size={16} /> 复制整单 SN</button>
+                </div>
+                <OutboundExportControls key={selectedOutboundDocument.order_id} mode={mode} disabled={recordBusy} loading={recordExportLoading}
+                  onExport={(password) => exportBusinessDocument("outbound", selectedOutboundDocument.order_id, selectedOutboundDocument.order_no, password)} />
+              </div>
+              {selectedOutboundDocument.void_info && <div className="v2-void-fact"><Ban size={18} /><div><strong>该出库订单已作废</strong><span>{formatDateTime(selectedOutboundDocument.void_info.voided_at)} · {selectedOutboundDocument.void_info.actor_id}</span><p>{selectedOutboundDocument.void_info.reason}</p></div></div>}
+              {!selectedOutboundDocument.void_eligibility.can_void && !selectedOutboundDocument.void_info && (
+                <details className="v2-outbound-void-reasons" key={selectedOutboundDocument.order_id}>
+                  <summary>当前不能作废{selectedOutboundDocument.void_eligibility.blockers.length > 0 && `（${selectedOutboundDocument.void_eligibility.blockers.length} 项原因）`}</summary>
+                  <ul>{selectedOutboundDocument.void_eligibility.blockers.map((blocker) => <li key={blocker}>{blocker}</li>)}</ul>
+                </details>
+              )}
+              <section aria-labelledby="v2-outbound-items-title">
+                <h4 id="v2-outbound-items-title">商品明细 <span>{selectedOutboundDocument.items.length} 件</span></h4>
+                <div className="v2-table-wrap v2-outbound-detail-table">
+                  <table>
+                    <thead><tr><th>商品 / SKU</th><th>SN</th><th>库存状态</th><th>出库单</th><th>质保</th><th>售后</th></tr></thead>
+                    <tbody>{selectedOutboundDocument.items.map((item) => (
+                      <tr key={`${item.barcode}-${item.shipment_line_id ?? "allocation"}`}>
+                        <td data-label="商品 / SKU"><strong>{item.sku_name}</strong><small>{item.sku_code}</small></td>
+                        <td data-label="SN" className="v2-mono">{item.barcode}</td>
+                        <td data-label="库存状态"><span className={`v2-badge inventory-${item.inventory_status}`}>{inventoryStatusLabels[item.inventory_status]}</span></td>
+                        <td data-label="出库单">{item.shipment_no ?? "未出库"}</td>
+                        <td data-label="质保">{item.warranty?.label_snapshot ?? "无质保"}</td>
+                        <td data-label="售后">{item.return_no ? <>{item.return_no}{item.returned_at && <small>{formatDateTime(item.returned_at)}</small>}</> : "—"}</td>
+                      </tr>
+                    ))}</tbody>
+                  </table>
+                </div>
+              </section>
+            </div>
           </section>
         </div>}
         {selectedReceiptDocument && <div className="v2-catalog-modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setSelectedReceiptDocument(null); }} onKeyDown={(event) => { if (event.key === "Escape") setSelectedReceiptDocument(null); }}>
           <section className="v2-catalog-modal v2-record-detail-modal" role="dialog" aria-modal="true" aria-labelledby="v2-receipt-document-title" tabIndex={-1}>
           <header><div><span className="v2-eyebrow">收货单详情</span><h3 id="v2-receipt-document-title">{selectedReceiptDocument.receipt_no} · {selectedReceiptDocument.supplier_name ?? "未记录供应商"}</h3></div><div className="v2-detail-actions">
-            <button className="v2-button danger" type="button" disabled={!selectedReceiptDocument.void_eligibility.can_void || recordLoading} title={selectedReceiptDocument.void_eligibility.blockers.join("；") || "作废收货单"} onClick={() => openVoidDialog("receipt", selectedReceiptDocument.receipt_id, selectedReceiptDocument.receipt_no, selectedReceiptDocument.items.length, selectedReceiptDocument.void_eligibility)}><Ban size={16} /> 作废单据</button>
-            <button className="v2-button" type="button" onClick={() => openSnCopyDialog("receipt", selectedReceiptDocument.receipt_id, selectedReceiptDocument.receipt_no, selectedReceiptDocument.items.length)} disabled={recordLoading}><Copy size={16} /> 复制整单 SN</button>
-            <button className="v2-button" type="button" onClick={() => void exportBusinessDocument("receipt", selectedReceiptDocument.receipt_id, selectedReceiptDocument.receipt_no)}><Download size={16} /> 导出收货单</button>
+            <button className="v2-button danger" type="button" disabled={!selectedReceiptDocument.void_eligibility.can_void || recordBusy} title={selectedReceiptDocument.void_eligibility.blockers.join("；") || "作废收货单"} onClick={() => openVoidDialog("receipt", selectedReceiptDocument.receipt_id, selectedReceiptDocument.receipt_no, selectedReceiptDocument.items.length, selectedReceiptDocument.void_eligibility)}><Ban size={16} /> 作废单据</button>
+            <button className="v2-button" type="button" onClick={() => openSnCopyDialog("receipt", selectedReceiptDocument.receipt_id, selectedReceiptDocument.receipt_no, selectedReceiptDocument.items.length)} disabled={recordBusy}><Copy size={16} /> 复制整单 SN</button>
+            <button className="v2-button" type="button" onClick={() => void exportBusinessDocument("receipt", selectedReceiptDocument.receipt_id, selectedReceiptDocument.receipt_no)} disabled={recordBusy}><Download size={16} /> 导出收货单</button>
             <button className="v2-icon-button" type="button" onClick={() => setSelectedReceiptDocument(null)} aria-label="关闭详情" title="关闭"><X size={18} /></button>
           </div></header>
           <div className="v2-record-detail-body">
@@ -5004,7 +5077,7 @@ export default function InventoryWorkspace({
         </section>
         <div className="v2-settings-grid">
           {mode === "offline" && <form className="v2-panel v2-settings-panel v2-operation-password-panel" onSubmit={(event) => void changeOperationPassword(event)}>
-            <div className="v2-settings-heading"><div><h3>危险操作密码</h3><small>用于作废入库单和出库单</small></div><KeyRound size={20} /></div>
+            <div className="v2-settings-heading"><div><h3>危险操作密码</h3><small>用于单据作废、复制整单 SN 和导出供应商信息</small></div><KeyRound size={20} /></div>
             <div className="v2-rule-hint"><ShieldAlert size={17} /><span>初始密码为 admin。密码只以 Argon2id 哈希保存在本机数据库中。</span></div>
             <label className="v2-settings-field"><span>当前密码</span><input type="password" value={operationCurrentPassword} onChange={(event) => setOperationCurrentPassword(event.target.value)} autoComplete="current-password" disabled={operationPasswordLoading} /></label>
             <label className="v2-settings-field"><span>新密码</span><input type="password" value={operationNewPassword} onChange={(event) => setOperationNewPassword(event.target.value)} autoComplete="new-password" minLength={5} maxLength={128} disabled={operationPasswordLoading} /></label>

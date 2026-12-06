@@ -1455,6 +1455,8 @@ pub struct NetworkWarehouse {
 
 #[derive(Debug, Error)]
 pub enum NetworkServiceError {
+    #[error("password confirmation failed")]
+    PasswordConfirmationFailed,
     #[error("invalid network request: {0}")]
     Invalid(String),
     #[error("network business conflict for {entity} {key}")]

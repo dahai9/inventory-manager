@@ -1570,6 +1570,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn supplier_export_requires_the_operation_password_and_resolves_the_receipt_supplier() {
+        let (database, path) = test_database("supplier-export").await;
+        let receipt = database
+            .post_receipt(receipt_request("supplier-export", "SUPPLIER-SN-1"))
+            .await
+            .expect("post receipt");
+        make_available(&database, &receipt).await;
+        let (order, _) = create_allocated_order(&database, &receipt, "supplier-export").await;
+        let ids = [order.order_id];
+        for password in ["", "wrong"] {
+            assert!(database
+                .outbound_documents_with_suppliers(&ids, password)
+                .await
+                .is_err());
+        }
+        let detail = database
+            .outbound_order_document(&ids[0])
+            .await
+            .expect("ordinary detail");
+        assert!(serde_json::to_value(&detail.items[0])
+            .unwrap()
+            .get("supplier_name")
+            .is_none());
+        let exported = database
+            .outbound_documents_with_suppliers(&ids, "admin")
+            .await
+            .expect("authorized export");
+        assert_eq!(
+            exported[0].items[0].supplier_name.as_deref(),
+            Some("测试供应商")
+        );
+        assert_eq!(exported[0].items[0].owner_name.as_deref(), Some("测试货主"));
+        close_database(database, path).await;
+    }
+
+    #[tokio::test]
     async fn receipt_void_requires_password_is_atomic_and_replays_idempotently() {
         let (database, path) = test_database("receipt").await;
         let receipt = database

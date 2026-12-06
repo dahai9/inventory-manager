@@ -389,6 +389,26 @@ impl NetworkClient {
         .await
     }
 
+    pub async fn outbound_documents_with_suppliers(
+        &self,
+        order_ids: &[String],
+        password: &str,
+    ) -> Result<Vec<OutboundOrderDocument>, NetworkClientError> {
+        // Keep each response within the same size limit as an ordinary document export.
+        let mut documents = Vec::with_capacity(order_ids.len());
+        for order_id in order_ids {
+            let document = self
+                .authorized_json(
+                    Method::POST,
+                    "/v1/records/outbound/export-with-suppliers",
+                    &serde_json::json!({ "order_id": order_id, "password": password }),
+                )
+                .await?;
+            documents.push(document);
+        }
+        Ok(documents)
+    }
+
     pub async fn void_receipt_document(
         &self,
         request: &VoidDocumentRequest,

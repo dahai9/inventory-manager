@@ -3113,6 +3113,48 @@ mod tests {
             )
             .await
             .expect("ship order");
+        let order_id = order.order_id.parse().expect("order uuid");
+        let ordinary = service
+            .outbound_order_document_network(tenant_id, &login.session_token, order_id)
+            .await
+            .expect("ordinary outbound document");
+        assert!(ordinary.items[0].supplier_name.is_none());
+        let denied = service
+            .outbound_document_with_suppliers_network(
+                tenant_id,
+                &login.session_token,
+                order_id,
+                "wrong",
+            )
+            .await
+            .expect_err("reject incorrect account password");
+        assert!(matches!(
+            denied,
+            NetworkServiceError::PasswordConfirmationFailed
+        ));
+        let failures: i32 = sqlx::query_scalar(
+            "SELECT failed_login_count FROM credentials WHERE tenant_id=$1 AND user_id=$2",
+        )
+        .bind(tenant_id)
+        .bind(user_id)
+        .fetch_one(&admin)
+        .await
+        .expect("read password failures");
+        assert_eq!(failures, 1);
+        let export = service
+            .outbound_document_with_suppliers_network(
+                tenant_id,
+                &login.session_token,
+                order_id,
+                password,
+            )
+            .await
+            .expect("authorize supplier export");
+        assert_eq!(export.items[0].barcode, barcode.to_ascii_uppercase());
+        assert_eq!(
+            export.items[0].supplier_name.as_deref(),
+            Some("Supplier OPS")
+        );
         let shipment_id = shipment.shipment_id.parse().expect("shipment uuid");
         let line_id = shipment.items[0]
             .shipment_line_id

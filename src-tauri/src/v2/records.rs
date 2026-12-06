@@ -1,3 +1,4 @@
+use super::auth::{reauthenticate_user_in_transaction, LockoutPolicy};
 use super::network::{
     NetworkResult, NetworkService, NetworkServiceError, PERMISSION_INVENTORY_READ,
 };
@@ -79,6 +80,8 @@ pub struct DocumentItem {
     pub barcode: String,
     pub inventory_status: String,
     pub allocation_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supplier_name: Option<String>,
     pub owner_name: Option<String>,
     pub shipment_id: Option<String>,
     pub shipment_line_id: Option<String>,
@@ -269,6 +272,42 @@ impl OfflineDatabase {
         &self,
         order_id: &str,
     ) -> Result<OutboundOrderDocument, String> {
+        self.load_outbound_document(order_id, false).await
+    }
+
+    pub async fn outbound_documents_with_suppliers(
+        &self,
+        order_ids: &[String],
+        password: &str,
+    ) -> Result<Vec<OutboundOrderDocument>, String> {
+        validate_batch_document_count(order_ids.len())?;
+        let mut transaction = self
+            .pool()
+            .begin()
+            .await
+            .map_err(|error| error.to_string())?;
+        super::voiding::verify_offline_password(
+            &mut transaction,
+            &super::voiding::operation_password_service()?,
+            password,
+        )
+        .await?;
+        transaction
+            .commit()
+            .await
+            .map_err(|error| error.to_string())?;
+        let mut documents = Vec::with_capacity(order_ids.len());
+        for order_id in order_ids {
+            documents.push(self.load_outbound_document(order_id, true).await?);
+        }
+        Ok(documents)
+    }
+
+    async fn load_outbound_document(
+        &self,
+        order_id: &str,
+        include_supplier: bool,
+    ) -> Result<OutboundOrderDocument, String> {
         let order = sqlx::query(
             r#"
             SELECT o.id, o.order_no, receiver.display_name AS receiver_name,
@@ -303,6 +342,7 @@ impl OfflineDatabase {
         let items = sqlx::query(outbound_document_sqlite())
             .bind(self.workspace_id())
             .bind(order_id)
+            .bind(include_supplier)
             .fetch_all(self.pool())
             .await
             .map_err(|error| format!("读取出库订单明细失败: {error}"))?
@@ -422,6 +462,7 @@ fn document_receipt_item_sqlite(row: sqlx::sqlite::SqliteRow) -> Result<Document
         barcode: row.try_get("barcode")?,
         inventory_status: row.try_get("inventory_status")?,
         allocation_status: None,
+        supplier_name: None,
         owner_name: row.try_get("owner_name")?,
         shipment_id: None,
         shipment_line_id: None,
@@ -440,6 +481,13 @@ fn outbound_document_sqlite() -> &'static str {
     SELECT sku.code AS sku_code, sku.name AS sku_name, iu.barcode,
            iu.inventory_status, a.status AS allocation_status,
            owner.display_name AS owner_name,
+           CASE WHEN ?3 THEN (
+               SELECT supplier.display_name
+                 FROM inbound_receipt_lines rl
+                 JOIN inbound_receipts receipt ON receipt.workspace_id = rl.workspace_id AND receipt.id = rl.receipt_id
+                 JOIN business_parties supplier ON supplier.workspace_id = receipt.workspace_id AND supplier.id = receipt.supplier_party_id
+                WHERE rl.workspace_id = ol.workspace_id AND rl.id = iu.inbound_receipt_line_id
+           ) END AS supplier_name,
            ship.id AS shipment_id, sl.id AS shipment_line_id,
            ship.shipment_no, ship.shipped_at,
            ship.warranty_duration_days, ship.warranty_label_snapshot,
@@ -469,6 +517,7 @@ fn document_outbound_item_sqlite(
         barcode: row.try_get("barcode")?,
         inventory_status: row.try_get("inventory_status")?,
         allocation_status: row.try_get("allocation_status")?,
+        supplier_name: row.try_get("supplier_name")?,
         owner_name: row.try_get("owner_name")?,
         shipment_id: row.try_get("shipment_id")?,
         shipment_line_id: row.try_get("shipment_line_id")?,
@@ -762,18 +811,23 @@ fn write_receipt_worksheet(
     configure_sheet(
         worksheet,
         checked_export_count("商品", document.items.len())? + table_row + 1,
+        false,
     )
 }
 
 pub fn write_outbound_workbook(
     path: impl AsRef<Path>,
     document: &OutboundOrderDocument,
+    include_supplier: bool,
 ) -> Result<(), String> {
     let mut workbook = Workbook::new();
     let styles = WorkbookStyles::new();
     let worksheet = workbook.add_worksheet();
     worksheet.set_name("出库单").map_err(xlsx_error)?;
-    write_outbound_worksheet(worksheet, document, false, &styles)?;
+    write_outbound_worksheet(worksheet, document, false, include_supplier, &styles)?;
+    if include_supplier {
+        write_supplier_statistics(&mut workbook, std::slice::from_ref(document), &styles)?;
+    }
 
     let returned = returned_outbound_items(document);
     if !returned.is_empty() {
@@ -789,11 +843,15 @@ pub fn write_outbound_batch_workbook(
     path: impl AsRef<Path>,
     documents: &[OutboundOrderDocument],
     include_after_sales: bool,
+    include_supplier: bool,
 ) -> Result<BatchDocumentExportResult, String> {
     validate_batch_document_count(documents.len())?;
     let mut workbook = Workbook::new();
     let styles = WorkbookStyles::new();
     let mut used_sheet_names = HashSet::new();
+    if include_supplier {
+        used_sheet_names.insert(SUPPLIER_STATISTICS_SHEET.to_owned());
+    }
     let mut item_count = 0usize;
     let mut after_sales_count = 0usize;
 
@@ -805,8 +863,16 @@ pub fn write_outbound_batch_workbook(
             &mut used_sheet_names,
         );
         worksheet.set_name(&sheet_name).map_err(xlsx_error)?;
-        let (document_item_count, document_after_sales_count) =
-            write_outbound_worksheet(worksheet, document, include_after_sales, &styles)?;
+        let (document_item_count, document_after_sales_count) = write_outbound_worksheet(
+            worksheet,
+            document,
+            include_after_sales,
+            include_supplier,
+            &styles,
+        )?;
+        if include_supplier && index == 0 {
+            write_supplier_statistics(&mut workbook, documents, &styles)?;
+        }
         item_count = item_count
             .checked_add(document_item_count)
             .ok_or_else(|| "批量导出商品数量过大".to_owned())?;
@@ -827,6 +893,7 @@ fn write_outbound_worksheet(
     worksheet: &mut Worksheet,
     document: &OutboundOrderDocument,
     include_after_sales: bool,
+    include_supplier: bool,
     styles: &WorkbookStyles,
 ) -> Result<(usize, usize), String> {
     let shipped_items: Vec<_> = document
@@ -915,6 +982,21 @@ fn write_outbound_worksheet(
     )?;
     let table_row = next_row + 2;
     write_item_table(worksheet, table_row, &export_items, true, &styles)?;
+    if include_supplier {
+        worksheet
+            .write_with_format(table_row, 6, "供应商", &styles.header)
+            .map_err(xlsx_error)?;
+        for (index, item) in export_items.iter().enumerate() {
+            worksheet
+                .write_with_format(
+                    table_row + index as u32 + 1,
+                    6,
+                    item.supplier_name.as_deref().unwrap_or(UNKNOWN_SUPPLIER),
+                    &styles.cell,
+                )
+                .map_err(xlsx_error)?;
+        }
+    }
     let export_item_count = checked_export_count("商品", export_items.len())?;
     let mut last_row = export_item_count + table_row + 1;
     let returned = returned_outbound_items(document);
@@ -930,8 +1012,101 @@ fn write_outbound_worksheet(
     } else {
         0
     };
-    configure_sheet(worksheet, last_row)?;
+    configure_sheet(worksheet, last_row, include_supplier)?;
     Ok((export_items.len(), included_after_sales_count))
+}
+
+const SUPPLIER_STATISTICS_SHEET: &str = "数据统计";
+
+const UNKNOWN_SUPPLIER: &str = "未记录供应商";
+
+fn write_supplier_statistics(
+    workbook: &mut Workbook,
+    documents: &[OutboundOrderDocument],
+    styles: &WorkbookStyles,
+) -> Result<(), String> {
+    let worksheet = workbook.add_worksheet();
+    worksheet
+        .set_name(SUPPLIER_STATISTICS_SHEET)
+        .map_err(xlsx_error)?;
+    worksheet
+        .write_row_with_format(
+            0,
+            0,
+            [
+                "供应商",
+                "SKU编码",
+                "商品名称",
+                "出库数",
+                "已退货数",
+                "净出货数",
+            ],
+            &styles.header,
+        )
+        .map_err(xlsx_error)?;
+
+    // Count shipment lines, including subsequent returns. Unshipped allocations
+    // may appear on a voided order but have never contributed to its shipments.
+    let mut groups = std::collections::BTreeMap::new();
+    for item in documents
+        .iter()
+        .flat_map(|doc| &doc.items)
+        .filter(|item| item.shipment_id.is_some())
+    {
+        let key = (
+            item.supplier_name.as_deref(),
+            item.sku_code.as_str(),
+            item.sku_name.as_str(),
+        );
+        let (shipped, returned) = groups.entry(key).or_insert((0u32, 0u32));
+        *shipped += 1;
+        *returned += u32::from(item.return_no.is_some());
+    }
+    let mut row = 1;
+    let mut total_shipped = 0;
+    let mut total_returned = 0;
+    for ((supplier, code, name), (shipped, returned)) in groups {
+        worksheet
+            .write_row_with_format(
+                row,
+                0,
+                [supplier.unwrap_or(UNKNOWN_SUPPLIER), code, name],
+                &styles.cell,
+            )
+            .map_err(xlsx_error)?;
+        worksheet
+            .write_row_with_format(
+                row,
+                3,
+                [shipped, returned, shipped - returned],
+                &styles.cell,
+            )
+            .map_err(xlsx_error)?;
+        total_shipped += shipped;
+        total_returned += returned;
+        row += 1;
+    }
+    worksheet
+        .write_with_format(row, 0, "合计", &styles.label)
+        .map_err(xlsx_error)?;
+    worksheet
+        .write_row_with_format(
+            row,
+            3,
+            [
+                total_shipped,
+                total_returned,
+                total_shipped - total_returned,
+            ],
+            &styles.label,
+        )
+        .map_err(xlsx_error)?;
+    for (column, width) in [26.0, 18.0, 26.0, 14.0, 14.0, 14.0].into_iter().enumerate() {
+        worksheet
+            .set_column_width(column as u16, width)
+            .map_err(xlsx_error)?;
+    }
+    Ok(())
 }
 
 fn returned_outbound_items(document: &OutboundOrderDocument) -> Vec<&DocumentItem> {
@@ -1137,15 +1312,19 @@ fn write_item_table(
 fn configure_sheet(
     worksheet: &mut rust_xlsxwriter::Worksheet,
     last_row: u32,
+    include_supplier: bool,
 ) -> Result<(), String> {
     for (column, width) in [18.0, 18.0, 26.0, 28.0, 20.0, 16.0].into_iter().enumerate() {
         worksheet
             .set_column_width(column as u16, width)
             .map_err(xlsx_error)?;
     }
+    if include_supplier {
+        worksheet.set_column_width(6, 26.0).map_err(xlsx_error)?;
+    }
     worksheet.set_landscape();
     worksheet
-        .set_print_area(0, 0, last_row, 5)
+        .set_print_area(0, 0, last_row, if include_supplier { 6 } else { 5 })
         .map_err(xlsx_error)?;
     Ok(())
 }
@@ -1229,7 +1408,7 @@ impl NetworkService {
                  LEFT JOIN outbound_shipments ship ON ship.tenant_id=sl.tenant_id AND ship.id=sl.outbound_shipment_id
                  LEFT JOIN outbound_return_lines ret ON ret.tenant_id=sl.tenant_id AND ret.outbound_shipment_line_id=sl.id
                 WHERE o.tenant_id=$1 AND ($2='%%' OR o.order_no ILIKE $2 OR receiver.display_name ILIKE $2 OR COALESCE(ship.shipment_no,'') ILIKE $2 OR COALESCE(sl.scanned_barcode_snapshot,'') ILIKE $2)
-                GROUP BY o.id, receiver.display_name ORDER BY o.created_at DESC,o.id DESC LIMIT $3"#,
+                GROUP BY o.tenant_id, o.id, receiver.display_name ORDER BY o.created_at DESC,o.id DESC LIMIT $3"#,
         ).bind(tenant_id).bind(search).bind(limit).fetch_all(&mut **authorized.sqlx_transaction()).await?;
         let result = rows
             .into_iter()
@@ -1300,7 +1479,66 @@ impl NetworkService {
             .database()
             .begin_authorized_request(tenant_id, session_token, PERMISSION_INVENTORY_READ)
             .await?;
-        let transaction = authorized.sqlx_transaction();
+        let document = Self::load_outbound_document_network(
+            authorized.sqlx_transaction(),
+            tenant_id,
+            order_id,
+            false,
+        )
+        .await?;
+        authorized.commit().await?;
+        Ok(document)
+    }
+
+    pub async fn outbound_document_with_suppliers_network(
+        &self,
+        tenant_id: Uuid,
+        session_token: &str,
+        order_id: Uuid,
+        password: &str,
+    ) -> NetworkResult<OutboundOrderDocument> {
+        let mut authorized = self
+            .database()
+            .begin_authorized_request(tenant_id, session_token, PERMISSION_INVENTORY_READ)
+            .await?;
+        let user_id = authorized.session().identity.user_id;
+        if let Err(error) = reauthenticate_user_in_transaction(
+            authorized.sqlx_transaction(),
+            self.password_service(),
+            tenant_id,
+            user_id,
+            password,
+            LockoutPolicy::default(),
+        )
+        .await
+        {
+            // Persist failed password attempts under the existing account lockout policy.
+            authorized.commit().await?;
+            return Err(match error {
+                super::auth::AuthError::InvalidCredentials
+                | super::auth::AuthError::LoginLocked => {
+                    NetworkServiceError::PasswordConfirmationFailed
+                }
+                error => NetworkServiceError::Auth(error),
+            });
+        }
+        let document = Self::load_outbound_document_network(
+            authorized.sqlx_transaction(),
+            tenant_id,
+            order_id,
+            true,
+        )
+        .await?;
+        authorized.commit().await?;
+        Ok(document)
+    }
+
+    async fn load_outbound_document_network(
+        transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        tenant_id: Uuid,
+        order_id: Uuid,
+        include_supplier: bool,
+    ) -> NetworkResult<OutboundOrderDocument> {
         let row = sqlx::query(
             r#"SELECT o.id,o.order_no,receiver.display_name AS receiver_name,o.status,o.created_at::text AS created_at,
                       (SELECT s.shipment_no FROM outbound_shipments s WHERE s.tenant_id=o.tenant_id AND s.outbound_order_id=o.id ORDER BY s.shipped_at DESC,s.id DESC LIMIT 1) AS latest_shipment_no,
@@ -1312,13 +1550,14 @@ impl NetworkService {
                  LEFT JOIN outbound_allocations a ON a.tenant_id=ol.tenant_id AND a.outbound_order_line_id=ol.id
                  LEFT JOIN outbound_shipment_lines sl ON sl.tenant_id=a.tenant_id AND sl.outbound_allocation_id=a.id
                  LEFT JOIN outbound_return_lines ret ON ret.tenant_id=sl.tenant_id AND ret.outbound_shipment_line_id=sl.id
-                WHERE o.tenant_id=$1 AND o.id=$2 GROUP BY o.id,receiver.display_name"#,
+                WHERE o.tenant_id=$1 AND o.id=$2 GROUP BY o.tenant_id,o.id,receiver.display_name"#,
         ).bind(tenant_id).bind(order_id).fetch_optional(&mut **transaction).await?
             .ok_or_else(|| super::network::NetworkServiceError::Invalid(format!("unknown outbound order {order_id}")))?;
         let order = outbound_record_postgres(row)?;
         let items = sqlx::query(outbound_document_postgres())
             .bind(tenant_id)
             .bind(order_id)
+            .bind(include_supplier)
             .fetch_all(&mut **transaction)
             .await?
             .into_iter()
@@ -1328,7 +1567,6 @@ impl NetworkService {
         let void_eligibility =
             outbound_void_eligibility_postgres(transaction, tenant_id, order_id, &order.status)
                 .await?;
-        authorized.commit().await?;
         Ok(OutboundOrderDocument {
             order,
             items,
@@ -1538,6 +1776,7 @@ fn document_receipt_item_postgres(row: sqlx::postgres::PgRow) -> Result<Document
         barcode: row.try_get("barcode")?,
         inventory_status: row.try_get("inventory_status")?,
         allocation_status: None,
+        supplier_name: None,
         owner_name: row.try_get("owner_name")?,
         shipment_id: None,
         shipment_line_id: None,
@@ -1554,6 +1793,13 @@ fn document_receipt_item_postgres(row: sqlx::postgres::PgRow) -> Result<Document
 fn outbound_document_postgres() -> &'static str {
     r#"SELECT sku.code AS sku_code,sku.name AS sku_name,iu.barcode,iu.inventory_status,
               a.status AS allocation_status,owner.display_name AS owner_name,
+              CASE WHEN $3 THEN (
+                  SELECT supplier.display_name
+                    FROM inbound_receipt_lines rl
+                    JOIN inbound_receipts receipt ON receipt.tenant_id=rl.tenant_id AND receipt.id=rl.receipt_id
+                    JOIN business_parties supplier ON supplier.tenant_id=receipt.tenant_id AND supplier.id=receipt.supplier_party_id
+                   WHERE rl.tenant_id=ol.tenant_id AND rl.id=iu.inbound_receipt_line_id
+              ) END AS supplier_name,
               ship.id AS shipment_id,sl.id AS shipment_line_id,ship.shipment_no,ship.shipped_at::text AS shipped_at,
               ship.warranty_duration_days,ship.warranty_label_snapshot,
               ship.warranty_started_at::text AS warranty_started_at,ship.warranty_expires_at::text AS warranty_expires_at,
@@ -1579,6 +1825,7 @@ fn document_outbound_item_postgres(
         barcode: row.try_get("barcode")?,
         inventory_status: row.try_get("inventory_status")?,
         allocation_status: row.try_get("allocation_status")?,
+        supplier_name: row.try_get("supplier_name")?,
         owner_name: row.try_get("owner_name")?,
         shipment_id: row
             .try_get::<Option<Uuid>, _>("shipment_id")?
@@ -1723,6 +1970,7 @@ mod tests {
                 inventory_status: "available".to_owned(),
                 allocation_status: None,
                 owner_name: Some("货主甲".to_owned()),
+                supplier_name: Some("供货方甲".to_owned()),
                 shipment_id: None,
                 shipment_line_id: None,
                 shipment_no: None,
@@ -1765,6 +2013,7 @@ mod tests {
                 inventory_status: if returned { "quarantined" } else { "delivered" }.to_owned(),
                 allocation_status: Some("shipped".to_owned()),
                 owner_name: Some("货主甲".to_owned()),
+                supplier_name: Some("供货方甲".to_owned()),
                 shipment_id: Some(format!("shipment-{barcode}")),
                 shipment_line_id: Some(format!("line-{barcode}")),
                 shipment_no: Some(format!("CK-{barcode}")),
@@ -1853,7 +2102,7 @@ mod tests {
             test_outbound_document("DD-002", "SN-O2", false),
         ];
 
-        let without = write_outbound_batch_workbook(&without_path, &documents, false)
+        let without = write_outbound_batch_workbook(&without_path, &documents, false, false)
             .expect("write outbound batch without after-sales");
         assert_eq!(without.document_count, 2);
         assert_eq!(without.item_count, 2);
@@ -1873,11 +2122,13 @@ mod tests {
         assert!(first_text.contains("SN-O1"));
         assert!(!first_text.contains("SN-O2"));
         assert!(!first_text.contains("售后记录"));
+        assert!(!first_text.contains("供应商"));
+        assert!(!first_text.contains("供货方甲"));
         assert!(!first_text.contains("TH-SN-O1"));
         assert!(second_text.contains("SN-O2"));
         assert!(!second_text.contains("SN-O1"));
 
-        let with = write_outbound_batch_workbook(&with_path, &documents, true)
+        let with = write_outbound_batch_workbook(&with_path, &documents, true, false)
             .expect("write outbound batch with after-sales");
         assert_eq!(with.document_count, 2);
         assert_eq!(with.item_count, 2);
@@ -1902,6 +2153,56 @@ mod tests {
 
         let _ = std::fs::remove_file(without_path);
         let _ = std::fs::remove_file(with_path);
+    }
+
+    #[test]
+    fn single_supplier_export_puts_statistics_before_returns() {
+        let path = std::env::temp_dir().join(format!("supplier-order-{}.xlsx", Uuid::now_v7()));
+        let doc = test_outbound_document("DD-1", "SN-1", true);
+        write_outbound_workbook(&path, &doc, true).expect("write supplier order");
+        let mut workbook: Xlsx<_> = open_workbook(&path).expect("open supplier order");
+        assert_eq!(workbook.sheet_names(), ["出库单", "数据统计", "售后记录"]);
+        let detail = workbook.worksheet_range("出库单").unwrap();
+        assert!(worksheet_text(&detail).contains("供货方甲"));
+        let summary = workbook.worksheet_range("数据统计").unwrap();
+        assert!(worksheet_text(&summary).contains("供货方甲|SKU-SN-1|商品-SN-1|1|1|0"));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn supplier_batch_statistics_group_shipped_units_across_selected_orders() {
+        let path = std::env::temp_dir().join(format!("supplier-batch-{}.xlsx", Uuid::now_v7()));
+        let first = test_outbound_document("数据统计", "SN-1", true);
+        let mut second = test_outbound_document("DD-2", "SN-2", false);
+        second.items[0]
+            .sku_code
+            .clone_from(&first.items[0].sku_code);
+        second.items[0]
+            .sku_name
+            .clone_from(&first.items[0].sku_name);
+        let mut unknown = second.items[0].clone();
+        unknown.barcode = "SN-3".to_owned();
+        unknown.supplier_name = None;
+        second.items.push(unknown);
+        let mut unshipped = second.items[0].clone();
+        unshipped.barcode = "SN-4".to_owned();
+        unshipped.shipment_id = None;
+        second.items.push(unshipped);
+        write_outbound_batch_workbook(&path, &[first, second], false, true)
+            .expect("write supplier batch");
+
+        let mut workbook: Xlsx<_> = open_workbook(&path).expect("open supplier batch");
+        assert_eq!(workbook.sheet_names(), ["数据统计 (2)", "数据统计", "DD-2"]);
+        let summary = workbook.worksheet_range("数据统计").unwrap();
+        let text = worksheet_text(&summary);
+        assert!(text.contains("供应商|SKU编码|商品名称|出库数|已退货数|净出货数"));
+        assert!(text.contains("供货方甲|SKU-SN-1|商品-SN-1|2|1|1"));
+        assert!(text.contains("未记录供应商|SKU-SN-1|商品-SN-1|1|0|1"));
+        assert!(text.contains("合计|||3|1|2"));
+        let detail = worksheet_text(&workbook.worksheet_range("DD-2").unwrap());
+        assert!(detail.contains("未记录供应商"));
+        assert!(!detail.contains("SN-4"));
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]
@@ -1930,8 +2231,9 @@ mod tests {
         unshipped.items[0].shipment_line_id = None;
         unshipped.items[0].shipment_no = None;
         unshipped.items[0].shipped_at = None;
-        let unshipped_error = write_outbound_batch_workbook(&unshipped_path, &[unshipped], false)
-            .expect_err("unshipped order must be rejected");
+        let unshipped_error =
+            write_outbound_batch_workbook(&unshipped_path, &[unshipped], false, false)
+                .expect_err("unshipped order must be rejected");
         assert!(unshipped_error.contains("DD-NOT-SHIPPED"));
         assert!(unshipped_error.contains("尚无已出库商品"));
         assert!(!unshipped_path.exists());
@@ -1955,6 +2257,7 @@ mod tests {
                 inventory_status: "delivered".to_owned(),
                 allocation_status: Some("shipped".to_owned()),
                 owner_name: Some("货主甲".to_owned()),
+                supplier_name: Some("供货方甲".to_owned()),
                 shipment_id: Some("shipment-1".to_owned()),
                 shipment_line_id: Some(format!("line-{barcode}")),
                 shipment_no: Some("CK-001".to_owned()),
@@ -1985,8 +2288,9 @@ mod tests {
                 blockers: vec!["存在未退回商品".to_owned()],
             },
         };
-        write_outbound_workbook(&path, &document).expect("write outbound workbook");
+        write_outbound_workbook(&path, &document, false).expect("write outbound workbook");
         let mut workbook: Xlsx<_> = open_workbook(&path).expect("open workbook");
+        assert_eq!(workbook.sheet_names(), ["出库单", "售后记录"]);
         let outbound = workbook.worksheet_range("出库单").expect("outbound sheet");
         let outbound_text = outbound
             .rows()
@@ -1994,6 +2298,8 @@ mod tests {
             .map(ToString::to_string)
             .collect::<Vec<_>>()
             .join("|");
+        assert!(!outbound_text.contains("供货方甲"));
+        assert!(!outbound_text.contains("供应商"));
         for expected in ["DD-001", "张三", "A", "B", "C", "一个月"] {
             assert!(outbound_text.contains(expected), "missing {expected}");
         }

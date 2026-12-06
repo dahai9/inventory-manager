@@ -2446,9 +2446,18 @@ async fn v2_export_outbound_order_document(
     database: tauri::State<'_, v2::OfflineDatabase>,
     order_id: String,
     path: String,
+    supplier_password: Option<String>,
 ) -> Result<(), String> {
-    let document = database.outbound_order_document(&order_id).await?;
-    v2::records::write_outbound_workbook(path, &document)
+    let document = if let Some(password) = &supplier_password {
+        database
+            .outbound_documents_with_suppliers(std::slice::from_ref(&order_id), password)
+            .await?
+            .pop()
+            .ok_or_else(|| "未找到要导出的出库订单".to_owned())?
+    } else {
+        database.outbound_order_document(&order_id).await?
+    };
+    v2::records::write_outbound_workbook(path, &document, supplier_password.is_some())
 }
 
 fn validate_document_export_selections(
@@ -2500,19 +2509,38 @@ async fn v2_export_outbound_order_documents(
     database: tauri::State<'_, v2::OfflineDatabase>,
     documents: Vec<v2::records::DocumentExportSelection>,
     path: String,
+    supplier_password: Option<String>,
     include_after_sales: bool,
 ) -> Result<v2::records::BatchDocumentExportResult, String> {
     let selections = validate_document_export_selections(documents)?;
-    let mut loaded = Vec::with_capacity(selections.len());
-    for selection in selections {
-        loaded.push(
-            database
-                .outbound_order_document(&selection.document_id)
-                .await
-                .map_err(|error| format!("读取出库订单 {} 失败：{error}", selection.document_no))?,
-        );
-    }
-    v2::records::write_outbound_batch_workbook(path, &loaded, include_after_sales)
+    let loaded = if let Some(password) = &supplier_password {
+        let order_ids = selections
+            .into_iter()
+            .map(|selection| selection.document_id)
+            .collect::<Vec<_>>();
+        database
+            .outbound_documents_with_suppliers(&order_ids, password)
+            .await?
+    } else {
+        let mut loaded = Vec::with_capacity(selections.len());
+        for selection in selections {
+            loaded.push(
+                database
+                    .outbound_order_document(&selection.document_id)
+                    .await
+                    .map_err(|error| {
+                        format!("读取出库订单 {} 失败：{error}", selection.document_no)
+                    })?,
+            );
+        }
+        loaded
+    };
+    v2::records::write_outbound_batch_workbook(
+        path,
+        &loaded,
+        include_after_sales,
+        supplier_password.is_some(),
+    )
 }
 
 #[tauri::command]
@@ -2632,12 +2660,22 @@ async fn v2_network_export_outbound_order_document(
     client: tauri::State<'_, v2::network_client::NetworkClient>,
     order_id: String,
     path: String,
+    supplier_password: Option<String>,
 ) -> Result<(), String> {
-    let document = client
-        .outbound_order_document(&order_id)
-        .await
-        .map_err(|error| error.to_string())?;
-    v2::records::write_outbound_workbook(path, &document)
+    let document = if let Some(password) = &supplier_password {
+        client
+            .outbound_documents_with_suppliers(std::slice::from_ref(&order_id), password)
+            .await
+            .map_err(|error| error.to_string())?
+            .pop()
+            .ok_or_else(|| "未找到要导出的出库订单".to_owned())?
+    } else {
+        client
+            .outbound_order_document(&order_id)
+            .await
+            .map_err(|error| error.to_string())?
+    };
+    v2::records::write_outbound_workbook(path, &document, supplier_password.is_some())
 }
 
 #[tauri::command]
@@ -2664,19 +2702,39 @@ async fn v2_network_export_outbound_order_documents(
     client: tauri::State<'_, v2::network_client::NetworkClient>,
     documents: Vec<v2::records::DocumentExportSelection>,
     path: String,
+    supplier_password: Option<String>,
     include_after_sales: bool,
 ) -> Result<v2::records::BatchDocumentExportResult, String> {
     let selections = validate_document_export_selections(documents)?;
-    let mut loaded = Vec::with_capacity(selections.len());
-    for selection in selections {
-        loaded.push(
-            client
-                .outbound_order_document(&selection.document_id)
-                .await
-                .map_err(|error| format!("读取出库订单 {} 失败：{error}", selection.document_no))?,
-        );
-    }
-    v2::records::write_outbound_batch_workbook(path, &loaded, include_after_sales)
+    let loaded = if let Some(password) = &supplier_password {
+        let order_ids = selections
+            .into_iter()
+            .map(|selection| selection.document_id)
+            .collect::<Vec<_>>();
+        client
+            .outbound_documents_with_suppliers(&order_ids, password)
+            .await
+            .map_err(|error| error.to_string())?
+    } else {
+        let mut loaded = Vec::with_capacity(selections.len());
+        for selection in selections {
+            loaded.push(
+                client
+                    .outbound_order_document(&selection.document_id)
+                    .await
+                    .map_err(|error| {
+                        format!("读取出库订单 {} 失败：{error}", selection.document_no)
+                    })?,
+            );
+        }
+        loaded
+    };
+    v2::records::write_outbound_batch_workbook(
+        path,
+        &loaded,
+        include_after_sales,
+        supplier_password.is_some(),
+    )
 }
 
 #[derive(serde::Deserialize)]
