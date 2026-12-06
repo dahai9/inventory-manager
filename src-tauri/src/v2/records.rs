@@ -1,4 +1,3 @@
-use super::auth::{reauthenticate_user_in_transaction, LockoutPolicy};
 use super::network::{
     NetworkResult, NetworkService, NetworkServiceError, PERMISSION_INVENTORY_READ,
 };
@@ -1498,30 +1497,8 @@ impl NetworkService {
         password: &str,
     ) -> NetworkResult<OutboundOrderDocument> {
         let mut authorized = self
-            .database()
-            .begin_authorized_request(tenant_id, session_token, PERMISSION_INVENTORY_READ)
+            .authorize_supplier_lookup(tenant_id, session_token, Some(password))
             .await?;
-        let user_id = authorized.session().identity.user_id;
-        if let Err(error) = reauthenticate_user_in_transaction(
-            authorized.sqlx_transaction(),
-            self.password_service(),
-            tenant_id,
-            user_id,
-            password,
-            LockoutPolicy::default(),
-        )
-        .await
-        {
-            // Persist failed password attempts under the existing account lockout policy.
-            authorized.commit().await?;
-            return Err(match error {
-                super::auth::AuthError::InvalidCredentials
-                | super::auth::AuthError::LoginLocked => {
-                    NetworkServiceError::PasswordConfirmationFailed
-                }
-                error => NetworkServiceError::Auth(error),
-            });
-        }
         let document = Self::load_outbound_document_network(
             authorized.sqlx_transaction(),
             tenant_id,

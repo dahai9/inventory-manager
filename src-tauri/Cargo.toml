@@ -1,6 +1,6 @@
 [package]
 name = "inventory-manager"
-version = "0.3.13"
+version = "0.3.14"
 description = "A Tauri App"
 authors = ["you"]
 edition = "2021"
@@ -42,3 +42,6 @@ thiserror = "2"
 time = { version = "0.3", features = ["formatting", "parsing"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal"] }
 uuid = { version = "1", features = ["serde", "v7"] }
+roxmltree = "0.21"
+tempfile = "3.27"
+zip = { version = "7.2", default-features = false, features = ["deflate"] }

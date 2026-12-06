@@ -149,6 +149,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "/v1/inventory/barcodes/exists",
             post(inventory_barcode_exists),
         )
+        .route(
+            "/v1/inventory/barcodes/suppliers",
+            post(lookup_sn_suppliers),
+        )
         .route("/v1/inventory/summary", post(inventory_summary))
         .route("/v1/inventory/trace", post(inventory_trace))
         .route("/v1/records/receipts/query", post(list_receipt_records))
@@ -530,6 +534,30 @@ async fn outbound_order_document(
     state
         .service
         .outbound_order_document_network(tenant_id, bearer, request.id)
+        .await
+        .map(Json)
+        .map_err(Into::into)
+}
+
+#[derive(Deserialize)]
+struct SupplierLookupRequest {
+    barcodes: Vec<String>,
+    export_password: Option<String>,
+}
+
+async fn lookup_sn_suppliers(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Json(request): Json<SupplierLookupRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    state
+        .service
+        .lookup_sn_suppliers_network(
+            tenant_id(&headers)?,
+            bearer_token(&headers)?,
+            &request.barcodes,
+            request.export_password.as_deref(),
+        )
         .await
         .map(Json)
         .map_err(Into::into)

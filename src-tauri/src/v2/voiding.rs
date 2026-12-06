@@ -1606,6 +1606,78 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn lookup_sn_suppliers_prefers_current_units_and_reports_conflicting_history() {
+        use crate::v2::supplier_lookup::SupplierMatch;
+        let (database, path) = test_database("supplier-lookup").await;
+        let first = database
+            .post_receipt(receipt_request("first", "0001-SN"))
+            .await
+            .unwrap();
+        let mut barcodes: Vec<_> = (0..505).map(|i| format!("MISSING-{i}")).collect();
+        barcodes.extend([
+            " 0001-sn ".to_owned(),
+            "0001-SN".to_owned(),
+            "ZZ-LEGACY".to_owned(),
+        ]);
+        let historical = database
+            .post_receipt(receipt_request("legacy", "ZZ-LEGACY"))
+            .await
+            .unwrap();
+        sqlx::query("UPDATE inbound_receipts SET supplier_party_id=NULL WHERE id=?1")
+            .bind(historical.receipt_id)
+            .execute(database.pool())
+            .await
+            .unwrap();
+        let found = database.lookup_sn_suppliers(&barcodes, None).await.unwrap();
+        assert_eq!(found.len(), 2);
+        assert_eq!(
+            found["0001-SN"],
+            SupplierMatch::Matched("测试供应商".to_owned())
+        );
+        assert_eq!(found["ZZ-LEGACY"], SupplierMatch::MissingSupplier);
+        assert!(database.lookup_sn_suppliers(&[], Some("")).await.is_err());
+        assert!(database
+            .lookup_sn_suppliers(&barcodes, Some("wrong"))
+            .await
+            .is_err());
+        database
+            .void_receipt_document(void_request(&first.receipt_id, "void-first", "admin"))
+            .await
+            .unwrap();
+        let history = database.lookup_sn_suppliers(&barcodes, None).await.unwrap();
+        assert_eq!(history["0001-SN"], found["0001-SN"]);
+        database
+            .create_catalog_party(CreateCatalogPartyRequest {
+                display_name: "第二供应商".to_owned(),
+                role: CatalogPartyRole::Supplier,
+            })
+            .await
+            .unwrap();
+        let second = database
+            .post_receipt(PostReceiptRequest {
+                supplier_name: "第二供应商".to_owned(),
+                ..receipt_request("second", "0001-SN")
+            })
+            .await
+            .unwrap();
+        let current = database
+            .lookup_sn_suppliers(&barcodes, Some("admin"))
+            .await
+            .unwrap();
+        assert_eq!(
+            current["0001-SN"],
+            SupplierMatch::Matched("第二供应商".to_owned())
+        );
+        database
+            .void_receipt_document(void_request(&second.receipt_id, "void-second", "admin"))
+            .await
+            .unwrap();
+        let conflict = database.lookup_sn_suppliers(&barcodes, None).await.unwrap();
+        assert_eq!(conflict["0001-SN"], SupplierMatch::Ambiguous);
+        close_database(database, path).await;
+    }
+
+    #[tokio::test]
     async fn receipt_void_requires_password_is_atomic_and_replays_idempotently() {
         let (database, path) = test_database("receipt").await;
         let receipt = database

@@ -943,3 +943,28 @@ body:has(.v2-outbound-detail-backdrop) { overflow: hidden; }
   .v2-outbound-detail-table td { display: block; min-width: 0; padding: 0; border: 0; }
   .v2-outbound-detail-table td::before { content: attr(data-label); display: block; margin-bottom: 3px; color: var(--v2-muted); font: 12px/1.4 sans-serif; }
 }
+
+.v2-source-results { min-width: 0; }
+.v2-source-heading, .v2-source-pagination { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+.v2-source-heading h3 { margin: 0; overflow-wrap: anywhere; }
+.v2-source-heading > span, .v2-source-pagination > span { color: #475467; font-size: 12px; }
+.v2-source-legend { display: flex; flex-wrap: wrap; gap: 6px 18px; margin: 12px 0; padding: 0; list-style: none; }
+.v2-source-supplier { display: inline-flex; align-items: center; gap: 6px; overflow-wrap: anywhere; }
+.v2-source-sn { display: inline-block; padding: 3px 6px; border-radius: 4px; color: #101828; }
+.v2-source-supplier i { flex: 0 0 14px; height: 14px; border: 1px solid rgba(16,24,40,.25); border-radius: 3px; }
+.v2-source-export { display: flex; flex-wrap: wrap; align-items: end; gap: 8px 12px; margin: 16px 0; padding: 12px; border: 1px solid var(--v2-border); background: #f8fafc; border-radius: 6px; }
+.v2-source-export label { display: grid; gap: 4px; color: #475467; font-size: 12px; }
+.v2-source-export input, .v2-source-export select { height: 36px; max-width: 100%; padding: 0 8px; border: 1px solid #cfd7e3; border-radius: 6px; background: white; }
+.v2-source-export small { flex-basis: 100%; color: #475467; }
+.v2-source-table table { min-width: 440px; }
+.v2-source-table td { overflow-wrap: anywhere; }
+.v2-source-pagination { justify-content: flex-end; margin-top: 12px; }
+
+@media (max-width: 600px) {
+  .v2-source-table table { min-width: 0; table-layout: fixed; }
+  .v2-source-table th, .v2-source-table td { padding: 8px 4px; }
+  .v2-source-table th:nth-child(1) { width: 20%; }
+  .v2-source-table th:nth-child(2) { width: 16%; }
+  .v2-source-table th:nth-child(3) { width: 33%; }
+  .v2-source-supplier { max-width: 100%; }
+}

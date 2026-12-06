@@ -3155,6 +3155,34 @@ mod tests {
             export.items[0].supplier_name.as_deref(),
             Some("Supplier OPS")
         );
+        let lookup_barcodes = [
+            format!(" {} ", barcode.to_lowercase()),
+            "ABSENT-SN".to_owned(),
+        ];
+        for confirmation in [None, Some(password)] {
+            let found = service
+                .lookup_sn_suppliers_network(
+                    tenant_id,
+                    &login.session_token,
+                    &lookup_barcodes,
+                    confirmation,
+                )
+                .await
+                .expect("match SN to actual receipt supplier");
+            assert_eq!(found.len(), 1);
+            assert_eq!(
+                found[&barcode.to_uppercase()],
+                crate::v2::supplier_lookup::SupplierMatch::Matched("Supplier OPS".to_owned())
+            );
+        }
+        let denied = service
+            .lookup_sn_suppliers_network(tenant_id, &login.session_token, &[], Some(""))
+            .await
+            .expect_err("empty selection still needs export authorization");
+        assert!(matches!(
+            denied,
+            NetworkServiceError::PasswordConfirmationFailed
+        ));
         let shipment_id = shipment.shipment_id.parse().expect("shipment uuid");
         let line_id = shipment.items[0]
             .shipment_line_id

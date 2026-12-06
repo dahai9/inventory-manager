@@ -46,9 +46,10 @@ import {
 } from "lucide-react";
 import IdentityAdminPanel from "./IdentityAdminPanel";
 import LegacyImportPanel from "./LegacyImportPanel";
+import SpreadsheetSourcePanel from "./SpreadsheetSourcePanel";
 import "./InventoryWorkspace.css";
 
-type WorkspacePage = "overview" | "catalog" | "receipt" | "quality" | "inventory" | "lifecycle" | "records" | "returns" | "outbound" | "legacy-import" | "users" | "settings";
+type WorkspacePage = "overview" | "catalog" | "receipt" | "quality" | "inventory" | "lifecycle" | "records" | "returns" | "outbound" | "sn-source" | "legacy-import" | "users" | "settings";
 type WorkspaceMode = "offline" | "network";
 type NavigationGroupId = "operations" | "inventory_data" | "catalog" | "system";
 type SearchClearPreferenceKey = "inventory" | "lifecycle" | "records";
@@ -827,6 +828,7 @@ const navigationItems: NavigationItem[] = [
   { id: "inventory", label: "库存查询", description: "单件库存与追溯", icon: Boxes, group: "inventory_data" },
   { id: "lifecycle", label: "生命周期", description: "完整历史与最近订单", icon: History, group: "inventory_data" },
   { id: "records", label: "单据查询", description: "收货单与出库订单", icon: FileSpreadsheet, group: "inventory_data" },
+  { id: "sn-source", label: "表格 SN 寻源", description: "按表格条码查供应商", icon: Search, group: "inventory_data" },
   { id: "legacy-import", label: "Excel 导入", description: "历史数据迁移", icon: FileSpreadsheet, group: "inventory_data", mode: "offline" },
   { id: "catalog", label: "资料维护", description: "商品与往来方", icon: Tags, group: "catalog" },
   { id: "users", label: "用户与角色", description: "账号和权限", icon: Users, group: "system", mode: "network" },
@@ -5173,6 +5175,7 @@ export default function InventoryWorkspace({
           {page === "records" && renderRecords()}
           {page === "returns" && renderReturns()}
           {page === "outbound" && renderOutbound()}
+          {page === "sn-source" && <SpreadsheetSourcePanel key={workspaceContextRef.current} mode={mode} onBusyChange={handleChildPanelBusyChange} />}
           {page === "legacy-import" && <LegacyImportPanel actorId={resolvedActorId} activated={offlineActivated} onBusyChange={handleChildPanelBusyChange} onCommitted={() => void refreshDashboard()} />}
           {page === "users" && <IdentityAdminPanel currentUserId={networkStatus?.user_id ?? null} onBusyChange={handleChildPanelBusyChange} />}
           {page === "settings" && renderSettings()}

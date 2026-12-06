@@ -30,6 +30,7 @@ use super::records::{
     OutboundOrderDocument, OutboundOrderRecord, ReceiptDocument, ReceiptRecord, RecordSearchQuery,
     ReturnCandidate,
 };
+use super::supplier_lookup::{normalized_lookup_barcodes, SupplierMatch, LOOKUP_CHUNK_SIZE};
 use super::traceability::{InventoryBarcodeExistsResponse, InventoryTrace};
 use super::upgrade::{NetworkUpgradeImportRequest, NetworkUpgradeImportResponse};
 use super::voiding::{
@@ -39,6 +40,7 @@ use reqwest::{Client, Method, StatusCode};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -119,6 +121,8 @@ impl From<RefreshResponse> for NetworkSession {
 
 #[derive(Debug, thiserror::Error)]
 pub enum NetworkClientError {
+    #[error("{0}")]
+    InvalidInput(String),
     #[error("network API address is not configured")]
     NotConfigured,
     #[error("network client state is unavailable: {0}")]
@@ -387,6 +391,44 @@ impl NetworkClient {
             &serde_json::json!({"id": order_id}),
         )
         .await
+    }
+
+    pub async fn lookup_sn_suppliers(
+        &self,
+        barcodes: &[String],
+        export_password: Option<&str>,
+    ) -> Result<HashMap<String, SupplierMatch>, NetworkClientError> {
+        let barcodes =
+            normalized_lookup_barcodes(barcodes).map_err(NetworkClientError::InvalidInput)?;
+        let mut matches = HashMap::new();
+        // Even an empty export must obtain password confirmation from the server.
+        let mut remaining = barcodes.as_slice();
+        loop {
+            // Leave room for JSON escaping, the envelope and the response under the
+            // server/client size limits, even when a sheet contains long notes.
+            let mut bytes = 0usize;
+            let count = remaining
+                .iter()
+                .take(LOOKUP_CHUNK_SIZE)
+                .take_while(|sn| {
+                    bytes = bytes.saturating_add(sn.len().saturating_mul(6) + 4);
+                    bytes <= 1024 * 1024
+                })
+                .count();
+            let (batch, next) = remaining.split_at(count.max(1).min(remaining.len()));
+            let found: HashMap<String, SupplierMatch> = self
+                .authorized_json(
+                    Method::POST,
+                    "/v1/inventory/barcodes/suppliers",
+                    &serde_json::json!({ "barcodes": batch, "export_password": export_password }),
+                )
+                .await?;
+            matches.extend(found);
+            if next.is_empty() {
+                return Ok(matches);
+            }
+            remaining = next;
+        }
     }
 
     pub async fn outbound_documents_with_suppliers(
